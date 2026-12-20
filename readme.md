@@ -25,14 +25,9 @@ For stock Bitaxe hardware, use the upstream [ESP-Miner releases](https://github.
 
 ## Hardware design files
 
-The StarMiner BitaxeGamma601a V1.0 DC 12V hardware package is available in [`sch/`](./sch/). See [`sch/README_HARDWARE.md`](./sch/README_HARDWARE.md) for the PADS source inventory, schematic preview, Gerber outputs, and CERN-OHL-S-2 compliance notes.
+The hardware design files are in a separate repository, [ustarminer/StarMiner-hardware](https://github.com/ustarminer/StarMiner-hardware), under the CERN-OHL-S v2 licence. It covers three boards: 601 V1.0 (5 V) and 601a V1.1 and V1.2 (12 V). See the `README.md` there for the list of files and for the mapping between the boards and the hardware IDs that the firmware reports.
 
-Key hardware files:
-
-- [`sch/bitaxeGamma601a_V1.0.sch`](./sch/bitaxeGamma601a_V1.0.sch) - editable PADS schematic source.
-- [`sch/bitaxeGamma601a_V1.0.pcb`](./sch/bitaxeGamma601a_V1.0.pcb) - editable PADS PCB layout source.
-- [`sch/bitaxeGamma601a_V1.0_20260630.pdf`](./sch/bitaxeGamma601a_V1.0_20260630.pdf) - schematic PDF preview.
-- [`sch/gerbers/`](./sch/gerbers/) - PCB fabrication outputs exported from the PADS design.
+The design files published in June 2026 under [`sch/`](./sch/) are kept unchanged. They belong to the 601a V1.1 board; see [`sch/README_HARDWARE.md`](./sch/README_HARDWARE.md).
 
 ## Device photos
 

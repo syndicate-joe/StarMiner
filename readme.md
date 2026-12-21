@@ -1,8 +1,8 @@
 [![](https://dcbadge.vercel.app/api/server/3E8ca2dkcC)](https://discord.gg/osmu)
 
-![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/awxhw/StarMiner/total)
-![GitHub commit activity](https://img.shields.io/github/commit-activity/t/awxhw/StarMiner)
-![GitHub contributors](https://img.shields.io/github/contributors/awxhw/StarMiner)
+![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/ustarminer/StarMiner/total)
+![GitHub commit activity](https://img.shields.io/github/commit-activity/t/ustarminer/StarMiner)
+![GitHub contributors](https://img.shields.io/github/contributors/ustarminer/StarMiner)
 ![Alt](https://repobeats.axiom.co/api/embed/70889479b1e002c18a184b05bc5cbf2ed3718579.svg "Repobeats analytics image")
 
 <p align="center">
@@ -249,7 +249,7 @@ This configuration allows you to edit locally and compile the source code using 
 These instructions will assume an installation to your home directory.
 ```
 cd ~
-git clone --recursive https://github.com/awxhw/StarMiner.git
+git clone --recursive https://github.com/ustarminer/StarMiner.git
 cd StarMiner
 git checkout <the branch you want>
 git submodule update --init --recursive
@@ -280,7 +280,7 @@ Once the build is done exit out of the docker session and flash the new firmware
 
 This project uses git submodules (e.g. libsecp256k1). Clone with `--recursive`:
 ```
-git clone --recursive https://github.com/awxhw/StarMiner.git
+git clone --recursive https://github.com/ustarminer/StarMiner.git
 ```
 
 If you already have a checkout, initialize the submodules with:
@@ -336,7 +336,7 @@ the Stratum Host and Stratum Port.
 | :---: | :---: | :---: | :---: |
 | support@ustarminer.com | <img src="image/telegram.png" alt="Telegram contact QR code" width="120"> | <img src="image/whatsapp.png" alt="WhatsApp contact QR code" width="120"> | [www.ustarminer.com](https://www.ustarminer.com/) |
 
-For StarMiner DC 12V hardware questions, firmware issues, or compatibility reports, please contact support or open a [GitHub issue](https://github.com/awxhw/StarMiner/issues) with your board variant, firmware version, power supply details, and relevant logs.
+For StarMiner DC 12V hardware questions, firmware issues, or compatibility reports, please contact support with your board variant, firmware version, power supply details, and relevant logs.
 
 ## Brand and trademark notice
 

@@ -1,0 +1,14 @@
+{
+  "param": {
+    "timezone": "UTC+8",
+    "sch_on_hour": 0,
+    "sch_on_min": 0,
+    "sch_on_sec": 0,
+    "sch_off_hour": 0,
+    "sch_off_min": 0,
+    "sch_off_sec": 0,
+    "power_mode": 1,
+    "work_mode": 0
+  }
+}
+

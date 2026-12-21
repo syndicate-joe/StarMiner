@@ -78,6 +78,31 @@ double STRATUM_V1_get_response_time_ms(int request_id)
 static void debug_stratum_tx(const char *);
 int _parse_stratum_subscribe_result_message(const char * result_json_str, char ** extranonce, int * extranonce2_len);
 
+static void stratum_message_reset_for_parse(StratumApiV1Message *message)
+{
+    if (message == NULL) {
+        return;
+    }
+
+    free(message->error_str);
+    message->error_str = NULL;
+    message->method = STRATUM_UNKNOWN;
+    message->response_success = false;
+    message->should_abandon_work = 0;
+    message->mining_notification = NULL;
+    message->extranonce_str = NULL;
+}
+
+static void stratum_message_set_error(StratumApiV1Message *message, const char *error)
+{
+    if (message == NULL) {
+        return;
+    }
+
+    free(message->error_str);
+    message->error_str = strdup(error ? error : "unknown");
+}
+
 esp_transport_handle_t STRATUM_V1_transport_init(tls_mode tls, char * cert)
 {
     esp_transport_handle_t transport;
@@ -105,6 +130,7 @@ esp_transport_handle_t STRATUM_V1_transport_init(tls_mode tls, char * cert)
                 ESP_LOGI(TAG, "Using custom cert");
                 if (cert == NULL) {
                     ESP_LOGE(TAG, "Error: no TLS certificate");
+                    esp_transport_destroy(transport);
                     return NULL;
                 }
                 esp_transport_ssl_set_cert_data(transport, cert, strlen(cert));
@@ -215,7 +241,9 @@ char * STRATUM_V1_receive_jsonrpc_line(esp_transport_handle_t transport)
 
 void STRATUM_V1_parse(StratumApiV1Message * message, const char * stratum_json)
 {
-    ESP_LOGI(TAG, "rx: %s", stratum_json); // debug incoming stratum messages
+    ESP_LOGI(TAG, "rx len=%u", (unsigned int)strlen(stratum_json));
+
+    stratum_message_reset_for_parse(message);
 
     cJSON * json = cJSON_Parse(stratum_json);
 
@@ -243,7 +271,7 @@ void STRATUM_V1_parse(StratumApiV1Message * message, const char * stratum_json)
         } else if (strcmp("client.reconnect", method_json->valuestring) == 0) {
             result = CLIENT_RECONNECT;
         } else {
-            ESP_LOGI(TAG, "unhandled method in stratum message: %s", stratum_json);
+            ESP_LOGI(TAG, "unhandled method in stratum message: %s", method_json->valuestring);
         }
 
     //if there is no method, then it is a result
@@ -256,12 +284,12 @@ void STRATUM_V1_parse(StratumApiV1Message * message, const char * stratum_json)
         // if the result is null, then it's a fail
         if (result_json == NULL) {
             message->response_success = false;
-            message->error_str = strdup("unknown");
+            stratum_message_set_error(message, "unknown");
             
         // if it's an error, then it's a fail
         } else if (error_json != NULL && !cJSON_IsNull(error_json)) {
             message->response_success = false;
-            message->error_str = strdup("unknown");
+            stratum_message_set_error(message, "unknown");
             if (parsed_id < 5) {
                 result = STRATUM_RESULT_SETUP;
             } else {
@@ -272,7 +300,7 @@ void STRATUM_V1_parse(StratumApiV1Message * message, const char * stratum_json)
                 if (len >= 2) {
                     cJSON * error_msg = cJSON_GetArrayItem(error_json, 1);
                     if (cJSON_IsString(error_msg)) {
-                        message->error_str = strdup(cJSON_GetStringValue(error_msg));
+                        stratum_message_set_error(message, cJSON_GetStringValue(error_msg));
                     }
                 }
             }
@@ -288,9 +316,9 @@ void STRATUM_V1_parse(StratumApiV1Message * message, const char * stratum_json)
                 message->response_success = true;
             } else {
                 message->response_success = false;
-                message->error_str = strdup("unknown");
+                stratum_message_set_error(message, "unknown");
                 if (cJSON_IsString(reject_reason_json)) {
-                    message->error_str = strdup(cJSON_GetStringValue(reject_reason_json));
+                    stratum_message_set_error(message, cJSON_GetStringValue(reject_reason_json));
                 }                
             }
         
@@ -300,7 +328,7 @@ void STRATUM_V1_parse(StratumApiV1Message * message, const char * stratum_json)
 
             cJSON * extranonce2_len_json = cJSON_GetArrayItem(result_json, 2);
             if (extranonce2_len_json == NULL) {
-                ESP_LOGE(TAG, "Unable to parse extranonce2_len: %s", result_json->valuestring);
+                ESP_LOGE(TAG, "Unable to parse extranonce2_len");
                 message->response_success = false;
                 goto done;
             }
@@ -314,7 +342,7 @@ void STRATUM_V1_parse(StratumApiV1Message * message, const char * stratum_json)
 
             cJSON * extranonce_json = cJSON_GetArrayItem(result_json, 1);
             if (extranonce_json == NULL) {
-                ESP_LOGE(TAG, "Unable parse extranonce: %s", result_json->valuestring);
+                ESP_LOGE(TAG, "Unable parse extranonce");
                 message->response_success = false;
                 goto done;
             }
@@ -327,11 +355,11 @@ void STRATUM_V1_parse(StratumApiV1Message * message, const char * stratum_json)
                 result = STRATUM_RESULT_VERSION_MASK;
                 message->version_mask = strtoul(mask->valuestring, NULL, 16);
             } else {
-                ESP_LOGI(TAG, "error setting version mask: %s", stratum_json);
+                ESP_LOGI(TAG, "error setting version mask");
             }
 
         } else {
-            ESP_LOGI(TAG, "unhandled result in stratum message: %s", stratum_json);
+            ESP_LOGI(TAG, "unhandled result in stratum message: id=%" PRId64, parsed_id);
         }
     }
 
@@ -340,6 +368,13 @@ void STRATUM_V1_parse(StratumApiV1Message * message, const char * stratum_json)
     if (message->method == MINING_NOTIFY) {
 
         mining_notify * new_work = malloc(sizeof(mining_notify));
+        if (new_work == NULL) {
+            ESP_LOGE(TAG, "Unable to allocate mining notify");
+            message->method = STRATUM_UNKNOWN;
+            stratum_message_set_error(message, "mining notify allocation failed");
+            goto done;
+        }
+        memset(new_work, 0, sizeof(*new_work));
         // new_work->difficulty = difficulty;
         cJSON * params = cJSON_GetObjectItem(json, "params");
         new_work->job_id = strdup(cJSON_GetArrayItem(params, 0)->valuestring);
@@ -404,34 +439,36 @@ void STRATUM_V1_free_mining_notify(mining_notify * params)
 
 int _parse_stratum_subscribe_result_message(const char * result_json_str, char ** extranonce, int * extranonce2_len)
 {
+    int ret = -1;
     cJSON * root = cJSON_Parse(result_json_str);
     if (root == NULL) {
-        ESP_LOGE(TAG, "Unable to parse %s", result_json_str);
-        return -1;
+        ESP_LOGE(TAG, "Unable to parse subscribe result");
+        return ret;
     }
     cJSON * result = cJSON_GetObjectItem(root, "result");
     if (result == NULL) {
-        ESP_LOGE(TAG, "Unable to parse subscribe result %s", result_json_str);
-        return -1;
+        ESP_LOGE(TAG, "Unable to parse subscribe result array");
+        goto done;
     }
 
     cJSON * extranonce2_len_json = cJSON_GetArrayItem(result, 2);
     if (extranonce2_len_json == NULL) {
-        ESP_LOGE(TAG, "Unable to parse extranonce2_len: %s", result->valuestring);
-        return -1;
+        ESP_LOGE(TAG, "Unable to parse extranonce2_len");
+        goto done;
     }
     *extranonce2_len = extranonce2_len_json->valueint;
 
     cJSON * extranonce_json = cJSON_GetArrayItem(result, 1);
     if (extranonce_json == NULL) {
-        ESP_LOGE(TAG, "Unable parse extranonce: %s", result->valuestring);
-        return -1;
+        ESP_LOGE(TAG, "Unable parse extranonce");
+        goto done;
     }
     *extranonce = strdup(extranonce_json->valuestring);
+    ret = 0;
 
+done:
     cJSON_Delete(root);
-
-    return 0;
+    return ret;
 }
 
 int STRATUM_V1_subscribe(esp_transport_handle_t transport, int send_uid, const char * model)
@@ -440,7 +477,7 @@ int STRATUM_V1_subscribe(esp_transport_handle_t transport, int send_uid, const c
     char subscribe_msg[BUFFER_SIZE];
     const esp_app_desc_t *app_desc = esp_app_get_description();
     const char *version = app_desc->version;	
-    sprintf(subscribe_msg, "{\"id\": %d, \"method\": \"mining.subscribe\", \"params\": [\"bitaxe/%s/%s\"]}\n", send_uid, model, version);
+    sprintf(subscribe_msg, "{\"id\": %d, \"method\": \"mining.subscribe\", \"params\": [\"Starminer/%s/%s\"]}\n", send_uid, model, version);
     debug_stratum_tx(subscribe_msg);
 
     return esp_transport_write(transport, subscribe_msg, strlen(subscribe_msg), TRANSPORT_TIMEOUT_MS);
@@ -515,7 +552,7 @@ static void debug_stratum_tx(const char * msg)
     if (newline != NULL) {
         *newline = '\0';
     }
-    ESP_LOGI(TAG, "tx: %s", msg);
+    ESP_LOGI(TAG, "tx len=%u", (unsigned int)strlen(msg));
 
     //put it back!
     if (newline != NULL) {

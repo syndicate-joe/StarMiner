@@ -17,6 +17,68 @@ servers:
 
 components:
   schemas:
+    PoolCoinType:
+      type: string
+      enum: [BTC, OTHER]
+      default: BTC
+      description: >-
+        Pool currency. Only BTC jobs enable block-found indication and candidate
+        recording. OTHER still mines and submits shares. Saved pool settings apply
+        after restart; omitted fields retain the saved value, and old devices
+        without this setting default to BTC. Each job retains its source currency.
+    FinalTestPowerStatus:
+      type: object
+      description: >-
+        Cached TPS546 PMBus registers, encoded as decimal integers. While testing,
+        reports the current sample; after stopping, retains the pre-stop sample
+        until a new test session or reboot. Unavailable or failed reads are -1.
+        Warning bits alone do not fail aging. The first valid fault detected during
+        aging immediately reports error_code 953 (FINAL_TEST_POWER_FAULT), without
+        a consecutive-count threshold. The triggering sample is frozen before
+        stopping; error_msg starts with these eight register names and values
+        before the usual aging diagnostics.
+      required: [status, status_vout, status_iout, status_input, status_temperature, status_cml, status_other, status_mfr_specific]
+      properties:
+        status:
+          type: integer
+          minimum: -1
+          maximum: 65535
+          description: STATUS_WORD (0x79)
+        status_vout:
+          type: integer
+          minimum: -1
+          maximum: 255
+          description: STATUS_VOUT (0x7A)
+        status_iout:
+          type: integer
+          minimum: -1
+          maximum: 255
+          description: STATUS_IOUT (0x7B)
+        status_input:
+          type: integer
+          minimum: -1
+          maximum: 255
+          description: STATUS_INPUT (0x7C)
+        status_temperature:
+          type: integer
+          minimum: -1
+          maximum: 255
+          description: STATUS_TEMPERATURE (0x7D)
+        status_cml:
+          type: integer
+          minimum: -1
+          maximum: 255
+          description: STATUS_CML (0x7E)
+        status_other:
+          type: integer
+          minimum: -1
+          maximum: 255
+          description: STATUS_OTHER (0x7F)
+        status_mfr_specific:
+          type: integer
+          minimum: -1
+          maximum: 255
+          description: STATUS_MFR_SPECIFIC (0x80)
     SharesRejectedReason:
       type: object
       required:
@@ -102,6 +164,19 @@ components:
           description: Number of errors
           type: number
 
+    SystemBindingStatus:
+      type: object
+      required:
+        - apEnabled
+        - bindUser
+      properties:
+        apEnabled:
+          type: number
+          description: Whether the device is running in AP provisioning mode
+        bindUser:
+          type: boolean
+          description: Whether the device has been bound to a user account
+
     SystemInfo:
       type: object
       required:
@@ -111,6 +186,7 @@ components:
         - bestDiff
         - bestSessionDiff
         - boardVersion
+        - bindUser
         - coreVoltage
         - coreVoltageActual
         - current
@@ -134,7 +210,11 @@ components:
         - hashRate_10m
         - hashRate_1h
         - expectedHashrate
+        - error-code
         - errorPercentage
+        - errorPercentageAvg
+        - errorPercentage1m
+        - errorPercentage10m
         - hostname
         - idfVersion
         - invertscreen
@@ -183,6 +263,27 @@ components:
         - blockFound
         - hashrateMonitor
       properties:
+        selfTestParams:
+          type: object
+          properties:
+            power_status:
+              $ref: '#/components/schemas/FinalTestPowerStatus'
+            power_target_err_count:
+              type: integer
+              minimum: 1
+              maximum: 65535
+              default: 15
+              description: >-
+                Consecutive out-of-range power checks required before aging fails
+                with 901. Configured by the optional power_target_err_count field
+                in POST /api/v1/start_final_test. Missing or zero NVS uses
+                15; explicit values below 1 are rejected. Error 901 includes
+                STATUS_WORD and all seven detail registers from the pre-stop
+                snapshot in error_msg, both during aging and at final evaluation.
+        stratumCoinType:
+          $ref: '#/components/schemas/PoolCoinType'
+        fallbackStratumCoinType:
+          $ref: '#/components/schemas/PoolCoinType'
         ASICModel:
           type: string
           description: ASIC model identifier
@@ -201,6 +302,9 @@ components:
         boardVersion:
           type: string
           description: Hardware board version
+        bindUser:
+          type: boolean
+          description: Whether the device has been bound to a user account
         coreVoltage:
           type: number
           description: Configured ASIC core voltage
@@ -275,7 +379,16 @@ components:
           description: Expected hashrate at current voltage/frequency settings, in Gh/s
         errorPercentage:
           type: number
-          description: Hash error percentage
+          description: Current hash error percentage
+        errorPercentageAvg:
+          type: number
+          description: Weighted average hash error percentage for valid samples in the current mining session
+        errorPercentage1m:
+          type: number
+          description: Weighted rolling 1 minute hash error percentage for valid samples
+        errorPercentage10m:
+          type: number
+          description: Weighted rolling 10 minute hash error percentage for valid samples
         hostname:
           type: string
           description: Device hostname
@@ -306,6 +419,16 @@ components:
         nominalVoltage:
           type: integer
           description: Nominal board voltage
+        error-code:
+          type: array
+          description: Active runtime work error codes
+          items:
+            type: object
+            additionalProperties:
+              type: string
+            properties:
+              reason:
+                type: string
         overheat_mode:
           type: number
           description: Overheat protection mode
@@ -320,7 +443,7 @@ components:
           description: Current pool difficulty
         power:
           type: number
-          description: Power consumption in watts
+          description: Output power consumption in watts
         power_fault:
           type: string
           description: Voltage regulator fault reason, if any
@@ -511,6 +634,10 @@ components:
     Settings:
       type: object
       properties:
+        stratumCoinType:
+          $ref: '#/components/schemas/PoolCoinType'
+        fallbackStratumCoinType:
+          $ref: '#/components/schemas/PoolCoinType'
         useFallbackStratum:
           type: number
           description: Forces the use the fallback stratum pool
@@ -705,6 +832,25 @@ paths:
         '500':
           description: Internal server error
 
+  /api/system/binding:
+    get:
+      summary: Get binding status
+      description: Returns lightweight AP provisioning and user binding status for Web UI routing
+      operationId: getSystemBindingStatus
+      tags:
+        - system
+      responses:
+        '200':
+          description: Successful operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemBindingStatus'
+        '401':
+          description: Unauthorized - Client not in allowed network range
+        '500':
+          description: Internal server error
+
   /api/system/asic:
     get:
       summary: Get ASIC settings information
@@ -748,6 +894,38 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SystemStatistics'
+        '401':
+          description: Unauthorized - Client not in allowed network range
+        '500':
+          description: Internal server error
+
+  /api/v1/stop_final_test:
+    post:
+      summary: Stop final test with forced result
+      description: Force the running final test to pass or fail immediately
+      operationId: stopFinalTest
+      tags:
+        - factory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - errcode
+              properties:
+                errcode:
+                  type: integer
+                  description: 0 forces pass, non-zero forces fail and is written into final test error_code
+                errmsg:
+                  type: string
+                  description: Optional message shown in the final test result
+      responses:
+        '200':
+          description: Force result request accepted
+        '400':
+          description: Invalid request body
         '401':
           description: Unauthorized - Client not in allowed network range
         '500':

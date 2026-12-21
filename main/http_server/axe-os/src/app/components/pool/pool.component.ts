@@ -24,6 +24,7 @@ export class PoolComponent implements OnInit {
   public readonly DEFAULT_BITCOIN_ADDRESS = 'bc1qnp980s5fpp8l94p5cvttmtdqy8rvrq74qly2yrfmzkdsntqzlc5qkc4rkq';
 
   public pools: PoolType[] = ['stratum', 'fallbackStratum'];
+  public readonly coinTypes = ['BTC', 'OTHER'];
   public showPassword = { 'stratum': false, 'fallbackStratum': false };
   public showAdvancedOptions = { 'stratum': false, 'fallbackStratum': false };
 
@@ -49,6 +50,8 @@ export class PoolComponent implements OnInit {
       )
       .subscribe(info => {
         this.form = this.fb.group({
+          stratumCoinType: [info.stratumCoinType ?? 'BTC', [Validators.required]],
+          fallbackStratumCoinType: [info.fallbackStratumCoinType ?? 'BTC', [Validators.required]],
           stratumURL: [info.stratumURL, [
             Validators.required,
             Validators.pattern(/^(?!.*stratum\+tcp:\/\/)(?!.*:[1-9]\d{0,4}$).*$/),

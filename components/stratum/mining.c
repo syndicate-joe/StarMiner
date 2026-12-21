@@ -45,15 +45,65 @@ void calculate_merkle_root_hash(const uint8_t coinbase_tx_hash[32], const uint8_
     memcpy(dest, both_merkles, 32);
 }
 
+bool mining_parse_coinbase_height(const char *coinbase_1, uint32_t *height, uint32_t *payload_offset, uint8_t *height_len)
+{
+    if (!coinbase_1 || !height) {
+        return false;
+    }
+
+    int coinbase_1_len = strlen(coinbase_1) / 2;
+    int coinbase_1_offset = 41; // Skip version (4), inputcount (1), prevhash (32), vout (4)
+    if (coinbase_1_len < coinbase_1_offset) {
+        return false;
+    }
+
+    uint8_t scriptsig_len = 0;
+    hex2bin(coinbase_1 + (coinbase_1_offset * 2), &scriptsig_len, 1);
+    coinbase_1_offset++;
+    if (coinbase_1_len < coinbase_1_offset) {
+        return false;
+    }
+
+    uint8_t block_height_len = 0;
+    hex2bin(coinbase_1 + (coinbase_1_offset * 2), &block_height_len, 1);
+    coinbase_1_offset++;
+    if (coinbase_1_len < coinbase_1_offset ||
+        block_height_len == 0 ||
+        block_height_len > 4 ||
+        scriptsig_len < 1 + block_height_len ||
+        coinbase_1_len < coinbase_1_offset + block_height_len) {
+        return false;
+    }
+
+    uint32_t block_height = 0;
+    hex2bin(coinbase_1 + (coinbase_1_offset * 2), (uint8_t *)&block_height, block_height_len);
+    coinbase_1_offset += block_height_len;
+
+    *height = block_height;
+    if (payload_offset) {
+        *payload_offset = (uint32_t)coinbase_1_offset;
+    }
+    if (height_len) {
+        *height_len = block_height_len;
+    }
+    return true;
+}
+
 // take a mining_notify struct with ascii hex strings and convert it to a bm_job struct
 void construct_bm_job(mining_notify *params, const uint8_t merkle_root[32], const uint32_t version_mask, const uint32_t difficulty, bm_job *new_job)
 {
     new_job->version = params->version;
     new_job->target = params->target;
+    new_job->is_other_coin = params->is_other_coin;
     new_job->ntime = params->ntime;
     new_job->starting_nonce = 0;
+    new_job->block_height = 0;
     new_job->pool_diff = difficulty;
     reverse_32bit_words(merkle_root, new_job->merkle_root);
+
+    if (params->has_block_height) {
+        new_job->block_height = params->block_height;
+    }
 
     uint8_t prev_block_hash[32];
     hex2bin(params->prev_block_hash, prev_block_hash, 32);
@@ -116,6 +166,33 @@ void extranonce_2_generate(uint64_t extranonce_2, uint32_t length, char dest[sta
  */
 static const double truediffone = 26959535291011309493156476344723991336010898738574164086137773096960.0;
 
+void build_block_header(const bm_job *job, const uint32_t nonce, const uint32_t rolled_version, uint8_t header[80])
+{
+    memcpy(header, &rolled_version, 4);
+    reverse_32bit_words(job->prev_block_hash, header + 4);
+    reverse_32bit_words(job->merkle_root, header + 36);
+    memcpy(header + 68, &job->ntime, 4);
+    memcpy(header + 72, &job->target, 4);
+    memcpy(header + 76, &nonce, 4);
+}
+
+void calculate_block_hash_hex(const bm_job *job,
+                              const uint32_t nonce,
+                              const uint32_t rolled_version,
+                              char dest[65])
+{
+    uint8_t header[80];
+    uint8_t hash_result[32];
+    uint8_t display_hash[32];
+
+    build_block_header(job, nonce, rolled_version, header);
+    double_sha256_bin(header, sizeof(header), hash_result);
+    for (int i = 0; i < 32; i++) {
+        display_hash[i] = hash_result[31 - i];
+    }
+    bin2hex(display_hash, sizeof(display_hash), dest, 65);
+}
+
 /* testing a nonce and return the diff - 0 means invalid */
 double test_nonce_value(const bm_job *job, const uint32_t nonce, const uint32_t rolled_version)
 {
@@ -127,13 +204,7 @@ double test_nonce_value(const bm_job *job, const uint32_t nonce, const uint32_t 
     //     rolled_version = increment_bitmask(rolled_version, job->version_mask);
     // }
 
-    // copy data from job to header
-    memcpy(header, &rolled_version, 4);
-    reverse_32bit_words(job->prev_block_hash, header + 4);
-    reverse_32bit_words(job->merkle_root, header + 36);
-    memcpy(header + 68, &job->ntime, 4);
-    memcpy(header + 72, &job->target, 4);
-    memcpy(header + 76, &nonce, 4);
+    build_block_header(job, nonce, rolled_version, header);
 
     uint8_t hash_result[32];
     double_sha256_bin(header, 80, hash_result);

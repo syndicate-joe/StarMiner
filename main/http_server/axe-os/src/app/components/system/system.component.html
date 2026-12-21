@@ -13,4 +13,35 @@
             Identify device
         </button>
     </div>
+
+    <div class="card mt-3" *ngIf="networkDiagnostics$ | async as diag">
+        <h3>Network Diagnostics</h3>
+        <table>
+            <tr *ngFor="let row of getNetworkDiagnosticRows(diag)">
+                <td class="text-500 vertical-align-top white-space-nowrap pr-4" [ngClass]="row.class">{{ row.label }}</td>
+                <td class="vertical-align-top line-break-anywhere pr-2" [ngClass]="(row.class || '') + ' ' + (row.valueClass || '')" [attr.sensitive-data]="row.isSensitiveData ? '' : null" [pTooltip]="row.tooltip">{{ row.value }}</td>
+            </tr>
+        </table>
+    </div>
+
+    <div class="card mt-3">
+        <h3>ErrCode</h3>
+        <ng-container *ngIf="getRuntimeErrorRows(data.info) as errRows">
+            <div *ngIf="errRows.length; else noErrCode">
+                <div class="grid text-500 font-medium mb-2">
+                    <div class="col-12 md:col-4">time</div>
+                    <div class="col-12 md:col-2">code</div>
+                    <div class="col-12 md:col-6">reason</div>
+                </div>
+                <div class="grid mb-2" *ngFor="let row of errRows">
+                    <div class="col-12 md:col-4 white-space-nowrap">{{ row.time }}</div>
+                    <div class="col-12 md:col-2 white-space-nowrap">{{ row.code }}</div>
+                    <div class="col-12 md:col-6 line-break-anywhere">{{ row.reason }}</div>
+                </div>
+            </div>
+            <ng-template #noErrCode>
+                <div class="text-500">None</div>
+            </ng-template>
+        </ng-container>
+    </div>
 </div>

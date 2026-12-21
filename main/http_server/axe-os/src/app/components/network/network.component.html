@@ -1,4 +1,9 @@
 <div [ngClass]="{'card': (form$ | async), 'hidden': !(form$ | async)}">
+    <a *ngIf="isApNetwork" class="ap-back-link" routerLink="/ap">
+        <i class="pi pi-arrow-left"></i>
+        Back to app setup
+    </a>
+
     <h2>Network Configuration</h2>
 
     <app-network-edit></app-network-edit>

@@ -1,0 +1,271 @@
+:host {
+  --gap: clamp(.45rem, 1.2vh, .72rem);
+  --pad: clamp(.7rem, 2vh, 1.15rem);
+  --nav-h: 2.2rem;
+  --title: clamp(1.2rem, 3.6vw, 1.9rem);
+  --text: 1rem;
+  --line: 1.32;
+  --qr: clamp(150px, 21vh, 190px);
+  --store-w: calc(var(--qr) + 1.4rem);
+  --button-pad: clamp(.48rem, 1.3vh, .68rem) .85rem;
+  display: block;
+  position: fixed;
+  inset: var(--topbar-height) 0 0;
+  z-index: 20;
+  padding: clamp(.45rem, 1.4vh, .9rem) clamp(.55rem, 2vw, 1rem);
+  background: var(--surface-ground);
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+.ap-onboarding {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  overflow: hidden;
+}
+
+.ap-step-card {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: var(--gap);
+  width: min(100%, 620px);
+  height: min(100%, 500px);
+  min-height: 0;
+  margin-bottom: 0;
+  overflow: hidden;
+  padding: var(--pad);
+}
+
+.step-toolbar {
+  display: grid;
+  grid-template-columns: minmax(4rem, 1fr) auto minmax(4rem, 1fr);
+  align-items: center;
+  gap: .6rem;
+  min-height: 2rem;
+}
+
+.nav-link,
+.next-button,
+.download-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .45rem;
+  min-height: var(--nav-h);
+  border: 0;
+  font-weight: 700;
+}
+
+.nav-link {
+  justify-self: start;
+  padding: .35rem 0;
+  color: var(--primary-color);
+  background: transparent;
+}
+
+.toolbar-spacer {
+  min-height: var(--nav-h);
+}
+
+.step-indicator {
+  display: inline-flex;
+  justify-self: center;
+  gap: .32rem;
+  padding: .22rem .38rem;
+  border: 1px solid var(--surface-border);
+  border-radius: 999px;
+}
+
+.step-indicator span {
+  width: .38rem;
+  height: .38rem;
+  border-radius: 999px;
+  background: var(--surface-border);
+}
+
+.step-indicator .active {
+  width: 1.05rem;
+  background: var(--primary-color);
+}
+
+.step-page {
+  display: grid;
+  place-content: center;
+  gap: var(--gap);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.download-page {
+  text-align: center;
+}
+
+h2 {
+  margin: 0;
+  font-size: var(--title);
+  line-height: 1.1;
+}
+
+.intro-copy,
+.step-list li,
+.app-info-item span {
+  color: var(--text-color-secondary);
+  font-size: var(--text);
+  line-height: var(--line);
+}
+
+.intro-copy {
+  max-width: 640px;
+  margin: 0 auto;
+}
+
+.download-grid,
+.step-list,
+.app-info-list {
+  display: grid;
+  gap: var(--gap);
+  margin: 0;
+}
+
+.download-grid {
+  grid-template-columns: repeat(2, minmax(170px, 210px));
+  justify-content: center;
+}
+
+.download-page .download-grid {
+  margin-top: 1em;
+}
+
+.download-item {
+  display: grid;
+  justify-items: center;
+  gap: .45rem;
+}
+
+.download-item img {
+  width: var(--qr);
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+  padding: .25rem;
+  background: #fff;
+}
+
+.download-link {
+  width: var(--store-w);
+  padding: var(--button-pad);
+  color: var(--primary-color-text);
+  background: var(--primary-color);
+  text-decoration: none;
+}
+
+.step-footer {
+  display: flex;
+  justify-content: center;
+}
+
+.next-button {
+  min-width: 9rem;
+  padding: .4rem .75rem;
+  color: var(--primary-color);
+  background: transparent;
+  border: 1px solid var(--primary-color);
+}
+
+.next-button:disabled {
+  color: var(--text-color-secondary);
+  border-color: var(--surface-border);
+  opacity: .72;
+}
+
+.step-list {
+  padding-left: 1.25rem;
+}
+
+.app-info-item {
+  display: grid;
+  grid-template-columns: 1.55rem 1fr;
+  gap: .5rem;
+  align-items: start;
+}
+
+.app-info-item i {
+  color: var(--primary-color);
+}
+
+.step-list + .app-info-list {
+  margin-top: 1.5em;
+}
+
+.download-page h2,
+.setup-page h2 { font-size: calc(var(--title) * 1.12); text-align: center; }
+.setup-page .step-list { margin-top: 1em; }
+.setup-page li, .setup-page .app-info-item span { font-size: calc(var(--text) * 1.08); }
+
+@media (max-width: 575px) {
+  :host {
+    --gap: .42rem;
+    --pad: .46rem;
+    --nav-h: 1.75rem;
+    --title: clamp(.95rem, 4.15vw, 1.12rem);
+    --text: clamp(.68rem, 3.2vw, .8rem);
+    --line: 1.32;
+    --qr: clamp(122px, 23vh, 166px);
+    --store-w: calc(var(--qr) + 1rem);
+    --button-pad: .28rem .46rem;
+    padding: .42rem .5rem .5rem;
+  }
+
+  .ap-step-card {
+    width: 100%;
+    height: 100%;
+  }
+
+  .step-toolbar {
+    grid-template-columns: minmax(3.3rem, 1fr) auto minmax(3.3rem, 1fr);
+    gap: .32rem;
+    min-height: var(--nav-h);
+  }
+
+  .nav-link,
+  .download-link,
+  .next-button {
+    font-size: .76rem;
+  }
+
+  .step-indicator { gap: .24rem; padding: .18rem .3rem; }
+
+  .step-indicator span {
+    width: .32rem;
+    height: .32rem;
+  }
+
+  .step-indicator .active {
+    width: .86rem;
+  }
+
+  .download-grid {
+    grid-template-columns: 1fr;
+    gap: .62rem;
+    justify-items: center;
+  }
+
+  .step-list {
+    padding-left: 1rem;
+  }
+
+  .app-info-item {
+    grid-template-columns: 1.12rem 1fr;
+    gap: .3rem;
+  }
+
+  .step-list,
+  .app-info-list {
+    gap: .3rem;
+  }
+
+  .download-page h2,
+  .setup-page h2 { font-size: calc(var(--title) * 1.60); }
+  .setup-page .step-list { padding-left: 1.55rem; }
+  .setup-page li, .setup-page .app-info-item span { font-size: calc(var(--text) * 1.40); }
+}

@@ -1,15 +1,12 @@
-import { Component, ViewChild } from '@angular/core';
-import { Observable, switchMap, shareReplay, map, timer, distinctUntilChanged } from 'rxjs';
+import { Component, ElementRef, HostListener, ViewChild } from '@angular/core';
+import { Observable, switchMap, shareReplay, timer, distinctUntilChanged, finalize } from 'rxjs';
 import { HttpErrorResponse, HttpEventType } from '@angular/common/http';
 import { ToastrService } from 'ngx-toastr';
-import { FileUploadHandlerEvent, FileUpload } from 'primeng/fileupload';
-import { GithubUpdateService } from 'src/app/services/github-update.service';
 import { LoadingService } from 'src/app/services/loading.service';
 import { SystemService } from 'src/app/services/system.service';
-import { LocalStorageService } from 'src/app/local-storage.service';
 import { ModalComponent } from '../modal/modal.component';
 
-const IGNORE_RELEASE_CHECK_WARNING = 'IGNORE_RELEASE_CHECK_WARNING';
+type UpgradeTarget = 'firmware' | 'website';
 
 @Component({
   selector: 'app-update',
@@ -21,27 +18,24 @@ export class UpdateComponent {
   public firmwareUpdateProgress: number | null = null;
   public websiteUpdateProgress: number | null = null;
 
-  public checkLatestRelease: boolean = false;
-  public latestRelease$: Observable<any>;
-
   public info$: Observable<any>;
 
-  @ViewChild('firmwareUpload') firmwareUpload!: FileUpload;
-  @ViewChild('websiteUpload') websiteUpload!: FileUpload;
+  public pendingUpgradeType: UpgradeTarget | null = null;
+  public pendingUpgradeFile: File | null = null;
+  public upgradeInProgress = false;
+  public readonly upgradesDisabled = true;
 
-  @ViewChild(ModalComponent) modalComponent!: ModalComponent;
+  @ViewChild('firmwareInput') firmwareInput!: ElementRef<HTMLInputElement>;
+  @ViewChild('websiteInput') websiteInput!: ElementRef<HTMLInputElement>;
+
+  @ViewChild('compatibilityModal') compatibilityModal!: ModalComponent;
+  @ViewChild('confirmUpgradeModal') confirmUpgradeModal!: ModalComponent;
 
   constructor(
     private systemService: SystemService,
     private toastrService: ToastrService,
     private loadingService: LoadingService,
-    private githubUpdateService: GithubUpdateService,
-    private localStorageService: LocalStorageService,
   ) {
-    this.latestRelease$ = this.githubUpdateService.getReleases().pipe(map(releases => {
-      return releases[0];
-    }));
-
     this.info$ = timer(0, 5000).pipe(
       switchMap(() => this.systemService.getInfo()),
       distinctUntilChanged((prev, curr) => JSON.stringify(prev) === JSON.stringify(curr)),
@@ -49,17 +43,16 @@ export class UpdateComponent {
     );
   }
 
-  otaUpdate(event: FileUploadHandlerEvent) {
-    const file = event.files[0];
-    this.firmwareUpload.clear(); // clear the file upload component
-
-    if (file.name != 'esp-miner.bin') {
-      this.toastrService.error('Incorrect file, looking for esp-miner.bin.');
-      return;
-    }
-
+  private otaUpdate(file: File) {
+    this.upgradeInProgress = true;
     this.systemService.performOTAUpdate(file)
-      .pipe(this.loadingService.lockUIUntilComplete())
+      .pipe(
+        this.loadingService.lockUIUntilComplete(),
+        finalize(() => {
+          this.firmwareUpdateProgress = null;
+          this.upgradeInProgress = false;
+        })
+      )
       .subscribe({
         next: (event) => {
           if (event.type === HttpEventType.UploadProgress) {
@@ -79,25 +72,19 @@ export class UpdateComponent {
         },
         error: (err) => {
           this.toastrService.error(err.error);
-        },
-        complete: () => {
-          this.firmwareUpdateProgress = null;
         }
       });
   }
 
-  otaWWWUpdate(event: FileUploadHandlerEvent) {
-    const file = event.files[0];
-    this.websiteUpload.clear(); // clear the file upload component
-
-    if (file.name != 'www.bin') {
-      this.toastrService.error('Incorrect file, looking for www.bin.');
-      return;
-    }
-
+  private otaWWWUpdate(file: File) {
+    this.upgradeInProgress = true;
     this.systemService.performWWWOTAUpdate(file)
       .pipe(
         this.loadingService.lockUIUntilComplete(),
+        finalize(() => {
+          this.websiteUpdateProgress = null;
+          this.upgradeInProgress = false;
+        })
       ).subscribe({
         next: (event) => {
           if (event.type === HttpEventType.UploadProgress) {
@@ -121,45 +108,106 @@ export class UpdateComponent {
         error: (err) => {
           const errorMessage = err.error?.message || err.message || 'Unknown error occurred';
           this.toastrService.error(errorMessage);
-        },
-        complete: () => {
-          this.websiteUpdateProgress = null;
         }
       });
   }
 
-  // https://gist.github.com/elfefe/ef08e583e276e7617cd316ba2382fc40
-  public simpleMarkdownParser(markdown: string): string {
-    const toHTML = markdown
-      .replace(/^#{1,6}\s+(.+)$/gim, '<h4 class="mt-2">$1</h4>') // Headlines
-      .replace(/\*\*(.+?)\*\*|__(.+?)__/gim, '<b>$1</b>') // Bold text
-      .replace(/\*(.+?)\*|_(.+?)_/gim, '<i>$1</i>') // Italic text
-      .replace(/\[(.*?)\]\((.*?)\s?(?:"(.*?)")?\)/gm, '<a href="$2" class="underline text-white" target="_blank">$1</a>') // Markdown links
-      .replace(/(https?:\/\/github\.com\/.+\/(.+[^\s])+)/gim, (match, p1, p2) => `<a href="${p1}" target="_blank">${match.includes('/pull/') ? '#' : ''}${p2}</a>`) // Regular links
-      .replace(/@([^\s]+)/gim, ' <a href="https://github.com/$1" target="_blank">@$1</a> ') // Username links
-      .replace(/^\s*[-+*]\s?(.+)$/gim, '<li>$1</li>') // Unordered list
-      .replace(/`([^`]+)`/gim, '<code class="surface-100">$1</code>') // Code
-      .replace(/\r\n\r\n/gim, '<br>'); // Breaks
-
-    return toHTML.trim();
-  }
-
-  public handleReleaseCheck(): void {
-    if (this.localStorageService.getBool(IGNORE_RELEASE_CHECK_WARNING)) {
-      this.checkLatestRelease = true;
-    } else {
-      this.modalComponent.isVisible = true;
-    }
-  }
-
-  public continueReleaseCheck(skipWarning: boolean): void {
-    this.checkLatestRelease = true;
-    this.modalComponent.isVisible = false;
-
-    if (!skipWarning) {
+  public requestBrowse(type: UpgradeTarget): void {
+    if (this.upgradesDisabled || this.upgradeInProgress) {
       return;
     }
 
-    this.localStorageService.setBool(IGNORE_RELEASE_CHECK_WARNING, true);
+    this.pendingUpgradeType = type;
+    this.pendingUpgradeFile = null;
+    this.compatibilityModal.isVisible = true;
+  }
+
+  public confirmBrowse(): void {
+    if (this.upgradesDisabled || this.upgradeInProgress) {
+      return;
+    }
+
+    const type = this.pendingUpgradeType;
+    this.compatibilityModal.isVisible = false;
+
+    if (type === 'firmware') {
+      this.firmwareInput.nativeElement.click();
+      return;
+    }
+
+    if (type === 'website') {
+      this.websiteInput.nativeElement.click();
+    }
+  }
+
+  public cancelCompatibilityNotice(): void {
+    this.pendingUpgradeType = null;
+    this.pendingUpgradeFile = null;
+    this.compatibilityModal.isVisible = false;
+  }
+
+  public onFileSelected(type: UpgradeTarget, event: Event): void {
+    if (this.upgradesDisabled || this.upgradeInProgress) {
+      return;
+    }
+
+    const input = event.target as HTMLInputElement;
+    const file = input.files && input.files.length > 0 ? input.files[0] : null;
+    input.value = '';
+
+    if (!file) {
+      this.pendingUpgradeType = null;
+      return;
+    }
+
+    const expectedName = type === 'firmware' ? 'esp-miner.bin' : 'www.bin';
+    if (file.name != expectedName) {
+      this.toastrService.error(`Incorrect file, looking for ${expectedName}.`);
+      this.pendingUpgradeType = null;
+      return;
+    }
+
+    this.pendingUpgradeType = type;
+    this.pendingUpgradeFile = file;
+    this.confirmUpgradeModal.isVisible = true;
+  }
+
+  public confirmUpgrade(): void {
+    if (this.upgradesDisabled || this.upgradeInProgress) {
+      return;
+    }
+
+    const type = this.pendingUpgradeType;
+    const file = this.pendingUpgradeFile;
+
+    this.confirmUpgradeModal.isVisible = false;
+    this.pendingUpgradeType = null;
+    this.pendingUpgradeFile = null;
+
+    if (!type || !file) {
+      return;
+    }
+
+    if (type === 'firmware') {
+      this.otaUpdate(file);
+    } else {
+      this.otaWWWUpdate(file);
+    }
+  }
+
+  public cancelUpgrade(): void {
+    this.pendingUpgradeType = null;
+    this.pendingUpgradeFile = null;
+    this.confirmUpgradeModal.isVisible = false;
+  }
+
+  @HostListener('window:beforeunload', ['$event'])
+  public preventRefreshDuringUpgrade(event: BeforeUnloadEvent): void {
+    if (!this.upgradeInProgress) {
+      return;
+    }
+
+    event.preventDefault();
+    event.returnValue = '';
   }
 }

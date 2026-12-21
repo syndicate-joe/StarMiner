@@ -14,6 +14,22 @@
 
 static const char *TAG = "vcore";
 
+static TPS546_CONFIG TPS546_CONFIG_GAMMA_V2 = {
+    /* vin voltage */
+    .TPS546_INIT_VIN_ON = 11.0,
+    .TPS546_INIT_VIN_OFF = 10.5,
+    .TPS546_INIT_VIN_UV_WARN_LIMIT = 11.0, //Set to 0 to ignore. TI Bug in this register
+    .TPS546_INIT_VIN_OV_FAULT_LIMIT = 14.0,
+    /* vout voltage */
+    .TPS546_INIT_SCALE_LOOP = 0.25,
+    .TPS546_INIT_VOUT_MIN = 1,
+    .TPS546_INIT_VOUT_MAX = 2,
+    .TPS546_INIT_VOUT_COMMAND = 1.2,
+    /* iout current */
+    .TPS546_INIT_IOUT_OC_WARN_LIMIT = 25.00, /* A */
+    .TPS546_INIT_IOUT_OC_FAULT_LIMIT = 30.00 /* A */
+};
+
 static TPS546_CONFIG TPS546_CONFIG_DEFAULT = {
     /* vin voltage */
     .TPS546_INIT_VIN_ON = 4.8,
@@ -73,16 +89,38 @@ esp_err_t VCORE_init(GlobalState * GLOBAL_STATE)
         ESP_RETURN_ON_ERROR(INA260_init(), TAG, "INA260 init failed!");
     }
     if (GLOBAL_STATE->DEVICE_CONFIG.TPS546) {
+        bool apply_ovf_fix = device_config_requires_ovf_fix(&GLOBAL_STATE->DEVICE_CONFIG);
+        char hardware_version[48] = {0};
+        device_config_format_hardware_version(&GLOBAL_STATE->DEVICE_CONFIG,
+                                              hardware_version,
+                                              sizeof(hardware_version));
+        ESP_LOGI(TAG, "TPS546 OVF fix hardware=%s enabled=%d",
+                 hardware_version,
+                 apply_ovf_fix ? 1 : 0);
+
         switch (GLOBAL_STATE->DEVICE_CONFIG.family.id) {
             case GAMMA_TURBO:
-                ESP_RETURN_ON_ERROR(TPS546_init(TPS546_CONFIG_GAMMATURBO), TAG, "TPS546 init failed!");
+                ESP_RETURN_ON_ERROR(TPS546_init(TPS546_CONFIG_GAMMATURBO, apply_ovf_fix), TAG, "TPS546 init failed!");
                 break;
             case HEX:
             case SUPRA_HEX:
-                ESP_RETURN_ON_ERROR(TPS546_init(TPS546_CONFIG_HEX), TAG, "TPS546 init failed!");
+                ESP_RETURN_ON_ERROR(TPS546_init(TPS546_CONFIG_HEX, apply_ovf_fix), TAG, "TPS546 init failed!");
+                break;
+            case GAMMA:
+                if (GLOBAL_STATE->DEVICE_CONFIG.family.nominal_voltage >= 12) {
+                    ESP_RETURN_ON_ERROR(TPS546_init(TPS546_CONFIG_GAMMA_V2, apply_ovf_fix), TAG, "TPS546 init failed!");
+                    ESP_LOGI(TAG, "Using GAMMA 12V TPS546 configuration");
+                } else {
+                    ESP_RETURN_ON_ERROR(TPS546_init(TPS546_CONFIG_DEFAULT, apply_ovf_fix), TAG, "TPS546 init failed!");
+                    ESP_LOGI(TAG, "Using GAMMA 5V TPS546 configuration");
+                }
+                break;
+            case GAMMA_V2:
+                ESP_RETURN_ON_ERROR(TPS546_init(TPS546_CONFIG_GAMMA_V2, apply_ovf_fix), TAG, "TPS546 init failed!");
+                ESP_LOGI(TAG, "Using GAMMA_V2 TPS546 configuration");
                 break;
             default:
-                ESP_RETURN_ON_ERROR(TPS546_init(TPS546_CONFIG_DEFAULT), TAG, "TPS546 init failed!");
+                ESP_RETURN_ON_ERROR(TPS546_init(TPS546_CONFIG_DEFAULT, apply_ovf_fix), TAG, "TPS546 init failed!");
                 break;
         }
     }
@@ -103,6 +141,12 @@ esp_err_t VCORE_init(GlobalState * GLOBAL_STATE)
             gpio_set_level(GPIO_ASIC_ENABLE, 1);
         }
     }
+    if (device_config_supports_asic_enable_gpio(&GLOBAL_STATE->DEVICE_CONFIG)) {
+        gpio_set_direction(GPIO_ASIC_ENABLE, GPIO_MODE_OUTPUT);
+        //enable
+        gpio_set_level(GPIO_ASIC_ENABLE, 1);
+        ESP_LOGI(TAG, "GPIO_ASIC_ENABLE set output high.");
+    }
 
     return ESP_OK;
 }
@@ -120,9 +164,6 @@ esp_err_t VCORE_set_voltage(GlobalState * GLOBAL_STATE, float core_voltage)
         uint16_t voltage_domains = GLOBAL_STATE->DEVICE_CONFIG.family.voltage_domains;
         ESP_RETURN_ON_ERROR(TPS546_set_vout(core_voltage * voltage_domains), TAG, "TPS546 set voltage failed!");
     }
-    if (core_voltage == 0.0f && GLOBAL_STATE->DEVICE_CONFIG.asic_enable) {
-        gpio_set_level(GPIO_ASIC_ENABLE, 1);
-    }
 
     return ESP_OK;
 }
@@ -137,8 +178,13 @@ int16_t VCORE_get_voltage_mv(GlobalState * GLOBAL_STATE)
 
 esp_err_t VCORE_check_fault(GlobalState * GLOBAL_STATE) 
 {
+    return VCORE_check_fault_status(GLOBAL_STATE, NULL);
+}
+
+esp_err_t VCORE_check_fault_status(GlobalState * GLOBAL_STATE, uint16_t *out_status)
+{
     if (GLOBAL_STATE->DEVICE_CONFIG.TPS546) {
-        ESP_RETURN_ON_ERROR(TPS546_check_status(GLOBAL_STATE), TAG, "TPS546 check status failed!");
+        ESP_RETURN_ON_ERROR(TPS546_check_status(GLOBAL_STATE, out_status), TAG, "TPS546 check status failed!");
     }
     return ESP_OK;
 }

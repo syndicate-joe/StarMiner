@@ -36,6 +36,12 @@ void ASIC_task(void *pvParameters)
 
     while (1)
     {
+        if (GLOBAL_STATE->SYSTEM_MODULE.sleep_mode_active) {
+            ESP_LOGI(TAG, "Sleep mode active, asic task exit");
+            vTaskDelete(NULL);
+            return;
+        }
+
         // Check if ASIC is initialized before trying to send work
         if (!GLOBAL_STATE->ASIC_initalized) {
             vTaskDelay(100 / portTICK_PERIOD_MS);

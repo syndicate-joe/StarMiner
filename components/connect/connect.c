@@ -1,19 +1,28 @@
 #include <string.h>
+#include <inttypes.h>
+#include <time.h>
+#include <ctype.h>
+#include <stdlib.h>
 #include "esp_event.h"
 #include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_netif.h"
 #include "esp_wifi.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
 #include "lwip/err.h"
 #include "esp_wifi_types_generic.h"
+#include "esp_timer.h"
+#include "esp_sntp.h"
 
 #include "connect.h"
 #include "global_state.h"
 #include "nvs_config.h"
 
 // Maximum number of access points to scan
-#define MAX_AP_COUNT 20
+#define MAX_AP_COUNT 10
+#define NTP_SERVER_NAME_MAX_LEN 64
 
 #if CONFIG_ESP_WPA3_SAE_PWE_HUNT_AND_PECK
 #define ESP_WIFI_SAE_MODE WPA3_SAE_PWE_HUNT_AND_PECK
@@ -48,17 +57,361 @@
 
 static const char * TAG = "connect";
 
-static TimerHandle_t ip_acquire_timer = NULL;
+static const char *DEFAULT_NTP_SERVERS[] = {
+    "time1.aliyun.com",
+    "time.google.com",
+    "0.pool.ntp.org",
+    "1.pool.ntp.org",
+};
 
+static TimerHandle_t ip_acquire_timer = NULL;
+static TimerHandle_t wifi_reconnect_timer = NULL;
+
+static bool is_auto_opening_ap = true;
+static bool is_reinit_sta_in_progress = false;
 static bool is_scanning = false;
+static bool restore_ap_mode_after_scan = false;
+static bool s_ip_acquire_timed_out = false;
 static uint16_t ap_number = 0;
 static wifi_ap_record_t ap_info[MAX_AP_COUNT];
 static int s_retry_num = 0;
 static int clients_connected_to_ap = 0;
+static bool s_sntp_started = false;
+static GlobalState *s_sntp_global_state = NULL;
+static char s_ntp_server_storage[SNTP_MAX_SERVERS][NTP_SERVER_NAME_MAX_LEN];
+static portMUX_TYPE s_wifi_diag_mux = portMUX_INITIALIZER_UNLOCKED;
+static wifi_diag_snapshot_t s_wifi_diag = {
+    .state = WIFI_DIAG_NOT_CONFIGURED,
+    .reason_code = 0,
+    .rssi = -128,
+    .reason = "wifi is not configured",
+};
+
+static const uint32_t CLOCK_SYNC_VALID_EPOCH = 1700000000U;
+static const int WIFI_RETRY_ENABLE_AP_THRESHOLD = 3;
 
 static const char *get_wifi_reason_string(int reason);
+static const char *get_wifi_reconnect_status_text(int reason);
+static wifi_diag_state_t wifi_diag_state_from_reason(int reason);
+static bool has_configured_sta_ssid(const GlobalState *global_state);
+static uint32_t get_wifi_retry_delay_ms(int retry_num);
+static void cancel_wifi_reconnect(void);
+static void reset_wifi_timers(void);
+static void schedule_wifi_reconnect(GlobalState *global_state, uint32_t delay_ms, const char *reason);
+static void wifi_reconnect_timer_cb(TimerHandle_t xTimer);
 static void wifi_softap_on(void);
 static void wifi_softap_off(void);
+
+static void wifi_diag_set(wifi_diag_state_t state, int reason_code, int8_t rssi, const char *reason)
+{
+    wifi_diag_snapshot_t snapshot = {
+        .state = state,
+        .reason_code = reason_code,
+        .rssi = rssi,
+    };
+    if (reason) {
+        snprintf(snapshot.reason, sizeof(snapshot.reason), "%s", reason);
+    }
+
+    portENTER_CRITICAL(&s_wifi_diag_mux);
+    s_wifi_diag = snapshot;
+    portEXIT_CRITICAL(&s_wifi_diag_mux);
+}
+
+bool wifi_get_diag_snapshot(wifi_diag_snapshot_t *out)
+{
+    if (!out) {
+        return false;
+    }
+
+    portENTER_CRITICAL(&s_wifi_diag_mux);
+    *out = s_wifi_diag;
+    portEXIT_CRITICAL(&s_wifi_diag_mux);
+    return true;
+}
+
+static esp_netif_dns_info_t make_ipv4_dns(uint32_t addr)
+{
+    esp_netif_dns_info_t dns = {0};
+    dns.ip.type = ESP_IPADDR_TYPE_V4;
+    dns.ip.u_addr.ip4.addr = addr;
+    return dns;
+}
+
+static void configure_sta_dns_servers(esp_netif_t *netif, const esp_netif_ip_info_t *ip_info)
+{
+    if (netif == NULL || ip_info == NULL) {
+        return;
+    }
+
+    esp_netif_dns_info_t main_dns = make_ipv4_dns(ip_info->gw.addr);
+    esp_netif_dns_info_t backup_dns = make_ipv4_dns(ESP_IP4TOADDR(8, 8, 8, 8));
+    esp_netif_dns_info_t fallback_dns = make_ipv4_dns(ESP_IP4TOADDR(1, 1, 1, 1));
+
+    esp_err_t main_err = esp_netif_set_dns_info(netif, ESP_NETIF_DNS_MAIN, &main_dns);
+    esp_err_t backup_err = esp_netif_set_dns_info(netif, ESP_NETIF_DNS_BACKUP, &backup_dns);
+    esp_err_t fallback_err = esp_netif_set_dns_info(netif, ESP_NETIF_DNS_FALLBACK, &fallback_dns);
+
+    ESP_LOGI(TAG,
+             "STA DNS configured: main=" IPSTR "(%s) backup=8.8.8.8(%s) fallback=1.1.1.1(%s)",
+             IP2STR(&ip_info->gw),
+             esp_err_to_name(main_err),
+             esp_err_to_name(backup_err),
+             esp_err_to_name(fallback_err));
+}
+
+static void trim_spaces(char *text)
+{
+    if (!text) {
+        return;
+    }
+
+    size_t length = strlen(text);
+    while (length > 0 && isspace((unsigned char)text[length - 1])) {
+        text[length - 1] = '\0';
+        length--;
+    }
+
+    char *start = text;
+    while (*start && isspace((unsigned char)*start)) {
+        start++;
+    }
+
+    if (start != text) {
+        memmove(text, start, strlen(start) + 1);
+    }
+}
+
+static void configure_sntp_servers_from_nvs(void)
+{
+    char *ntp_server_csv = nvs_config_get_string(NVS_CONFIG_COMMON_NTP_SERVER);
+    int configured = 0;
+
+    memset(s_ntp_server_storage, 0, sizeof(s_ntp_server_storage));
+
+    if (ntp_server_csv && ntp_server_csv[0] != '\0') {
+        char *save_ptr = NULL;
+        char *token = strtok_r(ntp_server_csv, ",", &save_ptr);
+        while (token && configured < SNTP_MAX_SERVERS) {
+            trim_spaces(token);
+            if (token[0] != '\0') {
+                snprintf(s_ntp_server_storage[configured],
+                         NTP_SERVER_NAME_MAX_LEN,
+                         "%s",
+                         token);
+                esp_sntp_setservername(configured, s_ntp_server_storage[configured]);
+                ESP_LOGI(TAG, "SNTP server[%d]=%s (from NVS)", configured, s_ntp_server_storage[configured]);
+                configured++;
+            }
+            token = strtok_r(NULL, ",", &save_ptr);
+        }
+    }
+
+    if (ntp_server_csv) {
+        free(ntp_server_csv);
+    }
+
+    if (configured == 0) {
+        int defaults = sizeof(DEFAULT_NTP_SERVERS) / sizeof(DEFAULT_NTP_SERVERS[0]);
+        for (int i = 0; i < defaults && i < SNTP_MAX_SERVERS; i++) {
+            snprintf(s_ntp_server_storage[i],
+                     NTP_SERVER_NAME_MAX_LEN,
+                     "%s",
+                     DEFAULT_NTP_SERVERS[i]);
+            esp_sntp_setservername(i, s_ntp_server_storage[i]);
+            ESP_LOGI(TAG, "SNTP server[%d]=%s (default)", i, s_ntp_server_storage[i]);
+        }
+    }
+}
+
+static void sntp_time_sync_notification_cb(struct timeval *tv)
+{
+    if (!tv || tv->tv_sec <= 0) {
+        return;
+    }
+
+    if (s_sntp_global_state) {
+        s_sntp_global_state->SYSTEM_MODULE.lastClockSync = (uint32_t)tv->tv_sec;
+    }
+
+    time_t now = tv->tv_sec;
+    struct tm tm_now = {0};
+    localtime_r(&now, &tm_now);
+    ESP_LOGI(TAG,
+             "SNTP sync complete: %04d-%02d-%02d %02d:%02d:%02d (epoch=%" PRIu32 ")",
+             tm_now.tm_year + 1900,
+             tm_now.tm_mon + 1,
+             tm_now.tm_mday,
+             tm_now.tm_hour,
+             tm_now.tm_min,
+             tm_now.tm_sec,
+             (uint32_t)tv->tv_sec);
+}
+
+static void start_sntp_if_needed(GlobalState *global_state)
+{
+    s_sntp_global_state = global_state;
+
+    if (!s_sntp_started) {
+        esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+        configure_sntp_servers_from_nvs();
+        sntp_set_time_sync_notification_cb(sntp_time_sync_notification_cb);
+        esp_sntp_init();
+        s_sntp_started = true;
+        ESP_LOGI(TAG, "SNTP started");
+    }
+
+    time_t now = time(NULL);
+    if (now >= CLOCK_SYNC_VALID_EPOCH) {
+        if (global_state) {
+            global_state->SYSTEM_MODULE.lastClockSync = (uint32_t)now;
+        }
+        ESP_LOGI(TAG, "SNTP clock already valid on startup (epoch=%" PRIu32 ")", (uint32_t)now);
+    }
+}
+
+static esp_err_t ensure_sta_netif_and_dhcp(void)
+{
+    esp_netif_t *esp_netif_sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (esp_netif_sta == NULL) {
+        esp_netif_sta = esp_netif_create_default_wifi_sta();
+        if (esp_netif_sta == NULL) {
+            ESP_LOGE(TAG, "Failed to create default STA netif");
+            return ESP_FAIL;
+        }
+        ESP_LOGI(TAG, "Created default STA netif for reinit");
+    }
+
+    esp_err_t err = esp_netif_dhcpc_start(esp_netif_sta);
+    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
+        ESP_LOGE(TAG, "Failed to start STA DHCP client: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    return ESP_OK;
+}
+
+static bool has_configured_sta_ssid(const GlobalState *global_state)
+{
+    return global_state &&
+           global_state->SYSTEM_MODULE.ssid &&
+           global_state->SYSTEM_MODULE.ssid[0] != '\0';
+}
+
+static uint32_t get_wifi_retry_delay_ms(int retry_num)
+{
+    uint32_t delay_ms = 3000;
+
+    for (int i = 0; i < retry_num && delay_ms < 30000; ++i) {
+        delay_ms *= 2;
+        if (delay_ms >= 30000) {
+            delay_ms = 30000;
+            break;
+        }
+    }
+
+    return delay_ms;
+}
+
+static void ensure_wifi_apsta_for_recovery(void)
+{
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    esp_err_t err = esp_wifi_get_mode(&mode);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to get Wi-Fi mode during recovery: %s", esp_err_to_name(err));
+        return;
+    }
+
+    if (mode == WIFI_MODE_APSTA) {
+        return;
+    }
+
+    ESP_LOGI(TAG, "Enabling APSTA recovery mode");
+    wifi_softap_on();
+}
+
+static void cancel_wifi_reconnect(void)
+{
+    if (wifi_reconnect_timer != NULL) {
+        xTimerStop(wifi_reconnect_timer, 0);
+    }
+}
+
+static void reset_wifi_timers(void)
+{
+    if (ip_acquire_timer != NULL) {
+        xTimerStop(ip_acquire_timer, 0);
+        xTimerDelete(ip_acquire_timer, 0);
+        ip_acquire_timer = NULL;
+    }
+    if (wifi_reconnect_timer != NULL) {
+        xTimerStop(wifi_reconnect_timer, 0);
+        xTimerDelete(wifi_reconnect_timer, 0);
+        wifi_reconnect_timer = NULL;
+    }
+}
+
+static void schedule_wifi_reconnect(GlobalState *global_state, uint32_t delay_ms, const char *reason)
+{
+    if (!has_configured_sta_ssid(global_state)) {
+        return;
+    }
+
+    if (wifi_reconnect_timer == NULL) {
+        wifi_reconnect_timer = xTimerCreate("wifi_reconnect",
+                                            pdMS_TO_TICKS(delay_ms),
+                                            pdFALSE,
+                                            (void *)global_state,
+                                            wifi_reconnect_timer_cb);
+        if (wifi_reconnect_timer == NULL) {
+            ESP_LOGE(TAG, "Failed to create Wi-Fi reconnect timer");
+            return;
+        }
+    }
+
+    if (global_state != (GlobalState *)pvTimerGetTimerID(wifi_reconnect_timer)) {
+        vTimerSetTimerID(wifi_reconnect_timer, (void *)global_state);
+    }
+
+    xTimerStop(wifi_reconnect_timer, 0);
+    xTimerChangePeriod(wifi_reconnect_timer, pdMS_TO_TICKS(delay_ms), 0);
+    xTimerStart(wifi_reconnect_timer, 0);
+
+    ESP_LOGI(TAG, "Scheduled Wi-Fi reconnect in %u ms (%s)", delay_ms, reason ? reason : "unspecified");
+}
+
+static void wifi_reconnect_timer_cb(TimerHandle_t xTimer)
+{
+    GlobalState *global_state = (GlobalState *)pvTimerGetTimerID(xTimer);
+
+    if (!has_configured_sta_ssid(global_state)) {
+        return;
+    }
+    if (global_state->SYSTEM_MODULE.is_connected) {
+        return;
+    }
+    if (is_scanning) {
+        ESP_LOGI(TAG, "Deferring Wi-Fi reconnect while scan is in progress");
+        schedule_wifi_reconnect(global_state, 1000, "scan in progress");
+        return;
+    }
+
+    strcpy(global_state->SYSTEM_MODULE.wifi_status, "Reconnecting...");
+    ESP_LOGI(TAG, "Retrying Wi-Fi connection...");
+
+    esp_err_t err = esp_wifi_connect();
+    if (err == ESP_OK || err == ESP_ERR_WIFI_CONN || err == ESP_ERR_WIFI_STATE) {
+        if (err != ESP_OK) {
+            ESP_LOGI(TAG, "esp_wifi_connect already in progress: %s", esp_err_to_name(err));
+        }
+        return;
+    }
+
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_connect failed from reconnect timer: %s", esp_err_to_name(err));
+        schedule_wifi_reconnect(global_state, get_wifi_retry_delay_ms(s_retry_num), "connect call failed");
+    }
+}
 
 esp_err_t get_wifi_current_rssi(int8_t *rssi)
 {
@@ -76,6 +429,10 @@ esp_err_t get_wifi_current_rssi(int8_t *rssi)
 // Function to scan for available WiFi networks
 esp_err_t wifi_scan(wifi_ap_record_simple_t *ap_records, uint16_t *ap_count)
 {
+    if (!ap_records || !ap_count) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
     if (is_scanning) {
         ESP_LOGW(TAG, "Scan already in progress");
         return ESP_ERR_INVALID_STATE;
@@ -83,24 +440,52 @@ esp_err_t wifi_scan(wifi_ap_record_simple_t *ap_records, uint16_t *ap_count)
 
     ESP_LOGI(TAG, "Starting Wi-Fi scan!");
     is_scanning = true;
+    restore_ap_mode_after_scan = false;
 
-    wifi_ap_record_t current_ap_info;
-    if (esp_wifi_sta_get_ap_info(&current_ap_info) != ESP_OK) {
-        ESP_LOGI(TAG, "Forcing disconnect so that we can scan!");
-        esp_wifi_disconnect();
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    esp_err_t err = esp_wifi_get_mode(&mode);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to get Wi-Fi mode before scan: %s", esp_err_to_name(err));
+        is_scanning = false;
+        return err;
     }
 
-     wifi_scan_config_t scan_config = {
+    if (mode == WIFI_MODE_AP) {
+        ESP_LOGI(TAG, "Wi-Fi scan requested in AP mode, temporarily switching to APSTA");
+        err = ensure_sta_netif_and_dhcp();
+        if (err != ESP_OK) {
+            is_scanning = false;
+            return err;
+        }
+
+        err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to switch Wi-Fi mode to APSTA for scan: %s", esp_err_to_name(err));
+            is_scanning = false;
+            return err;
+        }
+
+        restore_ap_mode_after_scan = true;
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+
+    wifi_scan_config_t scan_config = {
         .ssid = 0,
         .bssid = 0,
         .channel = 0,
         .show_hidden = false
     };
 
-    esp_err_t err = esp_wifi_scan_start(&scan_config, false);
+    err = esp_wifi_scan_start(&scan_config, false);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Wi-Fi scan start failed with error: %s", esp_err_to_name(err));
+        if (restore_ap_mode_after_scan) {
+            esp_err_t restore_err = esp_wifi_set_mode(WIFI_MODE_AP);
+            if (restore_err != ESP_OK) {
+                ESP_LOGW(TAG, "Failed to restore Wi-Fi mode to AP after scan failure: %s", esp_err_to_name(restore_err));
+            }
+            restore_ap_mode_after_scan = false;
+        }
         is_scanning = false;
         return err;
     }
@@ -109,6 +494,13 @@ esp_err_t wifi_scan(wifi_ap_record_simple_t *ap_records, uint16_t *ap_count)
     while (is_scanning) {
         retries_remaining--;
         if (retries_remaining == 0) {
+            if (restore_ap_mode_after_scan) {
+                esp_err_t restore_err = esp_wifi_set_mode(WIFI_MODE_AP);
+                if (restore_err != ESP_OK) {
+                    ESP_LOGW(TAG, "Failed to restore Wi-Fi mode to AP after scan timeout: %s", esp_err_to_name(restore_err));
+                }
+                restore_ap_mode_after_scan = false;
+            }
             is_scanning = false;
             return ESP_FAIL;
         }
@@ -120,9 +512,15 @@ esp_err_t wifi_scan(wifi_ap_record_simple_t *ap_records, uint16_t *ap_count)
         ESP_LOGW(TAG, "No Wi-Fi networks found");
     }
 
-    *ap_count = ap_number;
-    memset(ap_records, 0, (*ap_count) * sizeof(wifi_ap_record_simple_t));
-    for (int i = 0; i < ap_number; i++) {
+    uint16_t result_count = ap_number;
+    if (result_count > MAX_AP_COUNT) {
+        ESP_LOGW(TAG, "Clamping Wi-Fi scan results from %u to %u", result_count, MAX_AP_COUNT);
+        result_count = MAX_AP_COUNT;
+    }
+
+    *ap_count = result_count;
+    memset(ap_records, 0, result_count * sizeof(wifi_ap_record_simple_t));
+    for (uint16_t i = 0; i < result_count; i++) {
         memcpy(ap_records[i].ssid, ap_info[i].ssid, sizeof(ap_records[i].ssid));
         ap_records[i].rssi = ap_info[i].rssi;
         ap_records[i].authmode = ap_info[i].authmode;
@@ -139,6 +537,8 @@ static void ip_timeout_callback(TimerHandle_t xTimer)
     if (!GLOBAL_STATE->SYSTEM_MODULE.is_connected) {
         ESP_LOGI(TAG, "Timeout waiting for IP address. Disconnecting...");
         strcpy(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, "IP Acquire Timeout");
+        s_ip_acquire_timed_out = true;
+        wifi_diag_set(WIFI_DIAG_IP_LOST, 0, -128, "ip acquire timeout");
         esp_wifi_disconnect();
     }
 }
@@ -149,10 +549,27 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
     if (event_base == WIFI_EVENT)
     {
         if (event_id == WIFI_EVENT_SCAN_DONE) {
-            esp_wifi_scan_get_ap_num(&ap_number);
+            uint16_t found_ap_count = 0;
+            esp_wifi_scan_get_ap_num(&found_ap_count);
+            ap_number = found_ap_count;
             ESP_LOGI(TAG, "Wi-Fi Scan Done");
-            if (esp_wifi_scan_get_ap_records(&ap_number, ap_info) != ESP_OK) {
+            uint16_t record_count = MAX_AP_COUNT;
+            if (esp_wifi_scan_get_ap_records(&record_count, ap_info) != ESP_OK) {
                 ESP_LOGI(TAG, "Failed esp_wifi_scan_get_ap_records");
+            } else {
+                if (found_ap_count > MAX_AP_COUNT) {
+                    ESP_LOGW(TAG, "Wi-Fi scan found %u APs, stored first %u", found_ap_count, record_count);
+                }
+                ap_number = record_count;
+            }
+            if (restore_ap_mode_after_scan) {
+                esp_err_t err = esp_wifi_set_mode(WIFI_MODE_AP);
+                if (err != ESP_OK) {
+                    ESP_LOGW(TAG, "Failed to restore Wi-Fi mode to AP after scan: %s", esp_err_to_name(err));
+                } else {
+                    ESP_LOGI(TAG, "Restored Wi-Fi mode to AP after scan");
+                }
+                restore_ap_mode_after_scan = false;
             }
             is_scanning = false;
         }
@@ -163,14 +580,22 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
         }
 
         if (event_id == WIFI_EVENT_STA_START) {
+            if (is_reinit_sta_in_progress) {
+                ESP_LOGI(TAG, "STA_START during reinit, skip auto-connect");
+                return;
+            }
             ESP_LOGI(TAG, "Connecting...");
             strcpy(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, "Connecting...");
+            wifi_diag_set(WIFI_DIAG_CONNECTING, 0, -128, "connecting");
             esp_wifi_connect();
         }
 
         if (event_id == WIFI_EVENT_STA_CONNECTED) {
             ESP_LOGI(TAG, "Acquiring IP...");
             strcpy(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, "Acquiring IP...");
+            s_ip_acquire_timed_out = false;
+            wifi_diag_set(WIFI_DIAG_IP_LOST, 0, -128, "acquiring ip");
+            cancel_wifi_reconnect();
 
             if (ip_acquire_timer == NULL) {
                 ip_acquire_timer = xTimerCreate("ip_acquire_timer", pdMS_TO_TICKS(30000), pdFALSE, (void *)GLOBAL_STATE, ip_timeout_callback);
@@ -188,28 +613,36 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
             }
 
             ESP_LOGI(TAG, "Could not connect to '%.*s' [rssi %d]: reason %d", event->ssid_len, event->ssid, event->rssi, event->reason);
-            if (clients_connected_to_ap > 0) {
-                ESP_LOGI(TAG, "Client(s) connected to AP, not retrying...");
-                sprintf(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, "Config AP connected!");
-                return;
+            GLOBAL_STATE->SYSTEM_MODULE.is_connected = false;
+            strcpy(GLOBAL_STATE->SYSTEM_MODULE.ip_addr_str, "");
+            if (s_ip_acquire_timed_out) {
+                s_ip_acquire_timed_out = false;
+                wifi_diag_set(WIFI_DIAG_IP_LOST, event->reason, event->rssi, "ip acquire timeout");
+            } else {
+                wifi_diag_set(wifi_diag_state_from_reason(event->reason),
+                              event->reason,
+                              event->rssi,
+                              get_wifi_reason_string(event->reason));
+            }
+            if (is_auto_opening_ap || s_retry_num >= WIFI_RETRY_ENABLE_AP_THRESHOLD) {
+                ensure_wifi_apsta_for_recovery();
             }
 
-            GLOBAL_STATE->SYSTEM_MODULE.is_connected = false;
-            wifi_softap_on();
-
-            sprintf(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, "%s (Error %d, retry #%d)", get_wifi_reason_string(event->reason), event->reason, s_retry_num);
+            sprintf(GLOBAL_STATE->SYSTEM_MODULE.wifi_status,
+                    "%s (Error %d, retry #%d)",
+                    get_wifi_reconnect_status_text(event->reason),
+                    event->reason,
+                    s_retry_num + 1);
             ESP_LOGI(TAG, "Wi-Fi status: %s", GLOBAL_STATE->SYSTEM_MODULE.wifi_status);
-
-            // Wait a little
-            vTaskDelay(5000 / portTICK_PERIOD_MS);
-
-            s_retry_num++;
-            ESP_LOGI(TAG, "Retrying Wi-Fi connection...");
-            esp_wifi_connect();
 
             if (ip_acquire_timer != NULL) {
                 xTimerStop(ip_acquire_timer, 0);
-            }            
+            }
+
+            schedule_wifi_reconnect(GLOBAL_STATE,
+                                    get_wifi_retry_delay_ms(s_retry_num),
+                                    get_wifi_reason_string(event->reason));
+            s_retry_num++;
         }
         
         if (event_id == WIFI_EVENT_AP_START) {
@@ -227,7 +660,9 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
         }
         
         if (event_id == WIFI_EVENT_AP_STADISCONNECTED) {
-            clients_connected_to_ap -= 1;
+            if (clients_connected_to_ap > 0) {
+                clients_connected_to_ap -= 1;
+            }
         }
     }
 
@@ -237,17 +672,24 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
 
         ESP_LOGI(TAG, "IPv4 Address: %s", GLOBAL_STATE->SYSTEM_MODULE.ip_addr_str);
         s_retry_num = 0;
+        cancel_wifi_reconnect();
 
-        xTimerStop(ip_acquire_timer, 0);
-            if (ip_acquire_timer != NULL) {
+        if (ip_acquire_timer != NULL) {
+            xTimerStop(ip_acquire_timer, 0);
         }
 
         GLOBAL_STATE->SYSTEM_MODULE.is_connected = true;
+        s_ip_acquire_timed_out = false;
 
         ESP_LOGI(TAG, "Connected to SSID: %s", GLOBAL_STATE->SYSTEM_MODULE.ssid);
         strcpy(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, "Connected!");
+        wifi_diag_set(WIFI_DIAG_OK, 0, -128, "connected");
 
         wifi_softap_off();
+
+        configure_sta_dns_servers(event->esp_netif, &event->ip_info);
+
+        start_sntp_if_needed(GLOBAL_STATE);
         
         // Create IPv6 link-local address after WiFi connection
         esp_netif_t *netif = event->esp_netif;
@@ -294,7 +736,7 @@ esp_netif_t * wifi_init_softap(GlobalState * GLOBAL_STATE)
     esp_netif_t * esp_netif_ap = esp_netif_create_default_wifi_ap();
 
     uint8_t mac[6];
-    esp_wifi_get_mac(ESP_IF_WIFI_AP, mac);
+    esp_efuse_mac_get_default(mac);
     // Format the last 4 bytes of the MAC address as a hexadecimal string
     snprintf(GLOBAL_STATE->SYSTEM_MODULE.ap_ssid, sizeof(GLOBAL_STATE->SYSTEM_MODULE.ap_ssid), "Bitaxe_%02X%02X", mac[4], mac[5]);
 
@@ -325,14 +767,166 @@ void toggle_wifi_softap(void)
 
 static void wifi_softap_off(void)
 {
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi_softap_off: esp_wifi_set_mode(STA) failed: %s", esp_err_to_name(err));
+    }
 }
 
 static void wifi_softap_on(void)
 {
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (err == ESP_ERR_WIFI_STOP_STATE) {
+        ESP_LOGW(TAG, "wifi_softap_on: Wi-Fi is stopped, trying esp_wifi_start()");
+        esp_err_t start_err = esp_wifi_start();
+        if (start_err != ESP_OK && start_err != ESP_ERR_WIFI_CONN) {
+            ESP_LOGW(TAG, "wifi_softap_on: esp_wifi_start failed: %s", esp_err_to_name(start_err));
+            return;
+        }
+        err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    }
+
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "wifi_softap_on: esp_wifi_set_mode(APSTA) failed: %s", esp_err_to_name(err));
+    }
 }
 
+esp_err_t wifi_reinit_sta(GlobalState *GLOBAL_STATE, const char * wifi_ssid, const char * wifi_pass)
+{
+    if (!GLOBAL_STATE || !wifi_ssid || !wifi_pass) {
+        ESP_LOGE(TAG, "wifi_reinit_sta invalid arg");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (GLOBAL_STATE->SYSTEM_MODULE.ssid) {
+        free(GLOBAL_STATE->SYSTEM_MODULE.ssid);
+        GLOBAL_STATE->SYSTEM_MODULE.ssid = NULL;
+    }
+    size_t ssid_len_copy = strlen(wifi_ssid) + 1;
+    GLOBAL_STATE->SYSTEM_MODULE.ssid = malloc(ssid_len_copy);
+    if (!GLOBAL_STATE->SYSTEM_MODULE.ssid) {
+        ESP_LOGE(TAG, "wifi_reinit_sta: failed to copy ssid");
+        return ESP_ERR_NO_MEM;
+    }
+    memcpy(GLOBAL_STATE->SYSTEM_MODULE.ssid, wifi_ssid, ssid_len_copy);
+
+    is_reinit_sta_in_progress = true;
+
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    esp_err_t err = esp_wifi_get_mode(&mode);
+    if (err == ESP_ERR_WIFI_NOT_INIT) {
+        ESP_LOGW(TAG, "wifi_reinit_sta: Wi-Fi not initialized, init now");
+        wifi_init(GLOBAL_STATE);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        err = esp_wifi_get_mode(&mode);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "wifi_reinit_sta: Wi-Fi init on-demand failed: %s", esp_err_to_name(err));
+            is_reinit_sta_in_progress = false;
+            return err;
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi_reinit_sta: esp_wifi_get_mode failed: %s", esp_err_to_name(err));
+        is_reinit_sta_in_progress = false;
+        return err;
+    }
+
+    err = ensure_sta_netif_and_dhcp();
+    if (err != ESP_OK) {
+        is_reinit_sta_in_progress = false;
+        return err;
+    }
+
+    if (mode != WIFI_MODE_STA && mode != WIFI_MODE_APSTA) {
+        ESP_LOGI(TAG, "wifi_reinit_sta: current mode=%d, switching to APSTA", mode);
+        err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "wifi_reinit_sta: esp_wifi_set_mode(APSTA) failed: %s", esp_err_to_name(err));
+            is_reinit_sta_in_progress = false;
+            return err;
+        }
+        mode = WIFI_MODE_APSTA;
+    }
+
+    uint32_t cur_seconds = (esp_timer_get_time() - GLOBAL_STATE->SYSTEM_MODULE.start_time) / 1000000;
+    ESP_LOGI(TAG, "wifi_reinit_sta called, cur_seconds=%u", cur_seconds);
+
+    wifi_auth_mode_t authmode;
+    is_auto_opening_ap = false;
+
+    if (strlen(wifi_pass) == 0) {
+        ESP_LOGI(TAG, "No Wi-Fi password provided, using open network");
+        authmode = WIFI_AUTH_OPEN;
+    } else {
+        ESP_LOGI(TAG, "Wi-Fi Password provided, using WPA2");
+        authmode = WIFI_AUTH_WPA2_PSK;
+    }
+
+    wifi_config_t wifi_sta_config = {
+        .sta =
+            {
+                .threshold.authmode = authmode,
+                .btm_enabled = 1,
+                .rm_enabled = 1,
+                .scan_method = WIFI_ALL_CHANNEL_SCAN,
+                .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
+                .pmf_cfg =
+                    {
+                        .capable = true,
+                        .required = false
+                    },
+        },
+    };
+
+    size_t ssid_len = strlen(wifi_ssid);
+    if (ssid_len > 32) ssid_len = 32;
+    memcpy(wifi_sta_config.sta.ssid, wifi_ssid, ssid_len);
+    if (ssid_len < 32) {
+        wifi_sta_config.sta.ssid[ssid_len] = '\0';
+    }
+
+    if (authmode != WIFI_AUTH_OPEN) {
+        strncpy((char *) wifi_sta_config.sta.password, wifi_pass, sizeof(wifi_sta_config.sta.password));
+        wifi_sta_config.sta.password[sizeof(wifi_sta_config.sta.password) - 1] = '\0';
+    }
+    // strncpy((char *) wifi_sta_config.sta.password, wifi_pass, 63);
+    // wifi_sta_config.sta.password[63] = '\0';
+
+    err = esp_wifi_set_config(WIFI_IF_STA, &wifi_sta_config);
+    if (err == ESP_ERR_WIFI_STATE) {
+        // STA may be in connecting state; disconnect first and retry setting config.
+        ESP_LOGW(TAG, "wifi_reinit_sta: sta busy, disconnect then retry set_config");
+        (void)esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(200));
+        err = esp_wifi_set_config(WIFI_IF_STA, &wifi_sta_config);
+    } else if (err == ESP_ERR_WIFI_NOT_STARTED) {
+        ESP_LOGW(TAG, "wifi_reinit_sta: Wi-Fi not started, start and retry set_config");
+        (void)esp_wifi_start();
+        vTaskDelay(pdMS_TO_TICKS(200));
+        err = esp_wifi_set_config(WIFI_IF_STA, &wifi_sta_config);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi_reinit_sta: esp_wifi_set_config failed: %s", esp_err_to_name(err));
+        is_reinit_sta_in_progress = false;
+        return err;
+    }
+
+    // IPv6 link-local address will be created after WiFi connection
+    
+    (void)esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(100));
+    err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi_reinit_sta: esp_wifi_connect failed: %s", esp_err_to_name(err));
+        is_reinit_sta_in_progress = false;
+        return err;
+    }
+    is_reinit_sta_in_progress = false;
+    ESP_LOGI(TAG, "wifi_reinit_sta: esp_wifi_connect called.");
+    ESP_LOGI(TAG, "wifi_reinit_sta finished.");
+
+    return ESP_OK;
+}
 /* Initialize wifi station */
 esp_netif_t * wifi_init_sta(const char * wifi_ssid, const char * wifi_pass)
 {
@@ -399,6 +993,12 @@ void wifi_init(void * pvParameters)
 {
     GlobalState * GLOBAL_STATE = (GlobalState *) pvParameters;
 
+    reset_wifi_timers();
+    s_retry_num = 0;
+    clients_connected_to_ap = 0;
+    is_scanning = false;
+    restore_ap_mode_after_scan = false;
+
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
@@ -423,6 +1023,10 @@ void wifi_init(void * pvParameters)
     /* Skip connection if SSID is null */
     if (strlen(GLOBAL_STATE->SYSTEM_MODULE.ssid) == 0) {
         ESP_LOGI(TAG, "No WiFi SSID provided, skipping connection");
+        strcpy(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, "Wi-Fi not configured");
+        wifi_diag_set(WIFI_DIAG_NOT_CONFIGURED, 0, -128, "wifi is not configured");
+
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
 
         /* Start WiFi */
         ESP_ERROR_CHECK(esp_wifi_start());
@@ -434,6 +1038,7 @@ void wifi_init(void * pvParameters)
     } else {
 
         char * wifi_pass = nvs_config_get_string(NVS_CONFIG_WIFI_PASS);
+        wifi_diag_set(WIFI_DIAG_CONNECTING, 0, -128, "connecting");
 
         /* Initialize STA */
         ESP_LOGI(TAG, "ESP_WIFI_MODE_STA");
@@ -541,4 +1146,48 @@ static const char *get_wifi_reason_string(int reason) {
         }
     }
     return "Unknown error";
+}
+
+static wifi_diag_state_t wifi_diag_state_from_reason(int reason)
+{
+    switch (reason) {
+        case WIFI_REASON_AUTH_FAIL:
+        case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+        case WIFI_REASON_HANDSHAKE_TIMEOUT:
+        case WIFI_REASON_802_1X_AUTH_FAILED:
+            return WIFI_DIAG_AUTH_FAILED;
+        case WIFI_REASON_NO_AP_FOUND:
+        case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+        case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+        case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD:
+            return WIFI_DIAG_AP_NOT_FOUND;
+        case WIFI_REASON_BEACON_TIMEOUT:
+        case WIFI_REASON_TIMEOUT:
+        case WIFI_REASON_CONNECTION_FAIL:
+            return WIFI_DIAG_LINK_LOST;
+        default:
+            return WIFI_DIAG_DISCONNECTED_OTHER;
+    }
+}
+
+static const char *get_wifi_reconnect_status_text(int reason)
+{
+    switch (reason) {
+        case WIFI_REASON_AUTH_FAIL:
+        case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+        case WIFI_REASON_HANDSHAKE_TIMEOUT:
+        case WIFI_REASON_802_1X_AUTH_FAILED:
+            return "Auth failed, retrying";
+        case WIFI_REASON_NO_AP_FOUND:
+        case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+        case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+        case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD:
+            return "AP not found, retrying";
+        case WIFI_REASON_BEACON_TIMEOUT:
+        case WIFI_REASON_TIMEOUT:
+        case WIFI_REASON_CONNECTION_FAIL:
+            return "Link lost, retrying";
+        default:
+            return "Wi-Fi disconnected, retrying";
+    }
 }

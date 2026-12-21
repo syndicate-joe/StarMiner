@@ -13,7 +13,10 @@ import { AppComponent } from './app.component';
 import { EditComponent } from './components/edit/edit.component';
 import { PoolComponent } from './components/pool/pool.component';
 import { NetworkEditComponent } from './components/network-edit/network.edit.component';
+import { EntryComponent } from './components/entry/entry.component';
 import { HomeComponent } from './components/home/home.component';
+import { ApOnboardingComponent } from './components/ap-onboarding/ap-onboarding.component';
+import { OnboardingHomeComponent } from './components/onboarding-home/onboarding-home.component';
 import { ModalComponent } from './components/modal/modal.component';
 import { TooltipIconComponent } from './components/tooltip-icon/tooltip-icon.component';
 import { TooltipTextIconComponent } from './components/tooltip-text-icon/tooltip-text-icon.component';
@@ -43,7 +46,10 @@ const components = [
   AppComponent,
   EditComponent,
   NetworkEditComponent,
+  EntryComponent,
   HomeComponent,
+  ApOnboardingComponent,
+  OnboardingHomeComponent,
   ModalComponent,
   TooltipIconComponent,
   TooltipTextIconComponent,

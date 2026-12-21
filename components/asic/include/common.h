@@ -15,6 +15,7 @@ typedef enum
     REGISTER_DOMAIN_2_COUNT,
     REGISTER_DOMAIN_3_COUNT,
     REGISTER_ERROR_COUNT,    // error count register (all)
+    REGISTER_NONCE_TOTAL_COUNT_90, // 0x90 total nonce counter observation
 } register_type_t;
 
 typedef struct

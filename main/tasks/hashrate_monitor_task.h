@@ -5,6 +5,7 @@
 
 typedef struct {
     uint32_t value;
+    uint32_t delta;
     uint32_t time_ms;
     float hashrate;
 } measurement_t;
@@ -13,6 +14,9 @@ typedef struct {
     measurement_t* total_measurement;
     measurement_t** domain_measurements;
     measurement_t* error_measurement;
+    measurement_t* nonce_total_90_measurement;
+    measurement_t* primary_measurement;
+    bool has_8c_diagnostics;
 
     bool is_initialized;
 } HashrateMonitorModule;

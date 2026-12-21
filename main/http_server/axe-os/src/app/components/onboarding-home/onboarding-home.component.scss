@@ -1,0 +1,115 @@
+.onboarding-home {
+  .section-label {
+    margin: 0 0 .75rem;
+    color: var(--primary-color);
+    font-size: .78rem;
+    font-weight: 700;
+    letter-spacing: 0;
+    text-transform: uppercase;
+  }
+
+  h2 {
+    margin: 0;
+    font-size: 2rem;
+    line-height: 1.2;
+  }
+
+  .intro-copy {
+    max-width: 680px;
+    margin: 1rem 0 0;
+    color: var(--text-color-secondary);
+    line-height: 1.6;
+  }
+
+  .feature-icon {
+    margin-bottom: 1rem;
+    color: var(--primary-color);
+    font-size: 1.5rem;
+  }
+
+  .feature-card p,
+  .security-item span,
+  .step-list li {
+    color: var(--text-color-secondary);
+    line-height: 1.55;
+  }
+
+  .security-list {
+    display: grid;
+    gap: .85rem;
+  }
+
+  .security-item {
+    display: grid;
+    grid-template-columns: 1.75rem 1fr;
+    gap: .75rem;
+    align-items: start;
+  }
+
+  .security-item i {
+    color: var(--primary-color);
+    line-height: 1.55;
+  }
+
+  .step-list {
+    margin: 0;
+    padding-left: 1.35rem;
+  }
+
+  .download-grid {
+    display: grid;
+    gap: 1rem;
+  }
+
+  .download-item {
+    display: grid;
+    justify-items: center;
+    gap: .75rem;
+    padding: 1rem;
+    border: 1px solid var(--surface-border);
+  }
+
+  .download-item img {
+    width: 126px;
+    aspect-ratio: 1 / 1;
+    object-fit: contain;
+    padding: .35rem;
+    background: #fff;
+  }
+
+  .download-link,
+  .guide-link {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: .5rem;
+    min-height: 2.75rem;
+    padding: .7rem 1rem;
+    text-decoration: none;
+    font-weight: 700;
+  }
+
+  .download-link,
+  .guide-link {
+    width: 100%;
+    color: var(--primary-color-text);
+    background: var(--primary-color);
+  }
+
+  .guide-copy {
+    margin: 1.25rem 0 .65rem;
+    color: var(--text-color-secondary);
+    font-weight: 700;
+  }
+
+}
+
+@media (max-width: 575px) {
+  .onboarding-home h2 {
+    font-size: 1.55rem;
+  }
+
+  .onboarding-download {
+    order: -1;
+  }
+}

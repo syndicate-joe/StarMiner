@@ -1,6 +1,11 @@
 #include <string.h>
+#include <time.h>
+#include <ctype.h>
+#include <strings.h>
 #include "INA260.h"
 #include "esp_log.h"
+#include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "global_state.h"
@@ -19,6 +24,10 @@
 #include "asic_init.h"
 #include "asic_reset.h"
 #include "driver/uart.h"
+#include "stratum_task.h"
+#include "work_queue.h"
+#include "system.h"
+#include "factory/factory_settings.h"
 
 #define EPSILON 0.0001f
 #define POLL_RATE 1800
@@ -35,8 +44,11 @@
 #define TPS546_MAX_TEMP 145.0
 
 #define ASIC_REDUCTION 100.0
+#define SCHEDULE_TIME_JUMP_GUARD_SECONDS 120
 
 static const char * TAG = "power_management";
+static TaskHandle_t s_power_management_task_handle = NULL;
+static volatile bool s_schedule_check_requested = false;
 
 double pid_input = 0.0;
 double pid_output = 0.0;
@@ -55,6 +67,479 @@ int pid_startup_counter = 0;
 #define PID_STARTUP_RAMP_DURATION 17 // Number of cycles to RAMP DOWN D (Total startup duration PID_STARTUP_HOLD_DURATION + PID_STARTUP_RAMP_DURATION)
 
 PIDController pid;
+#define SCHEDULE_SLOT_COUNT 6
+
+typedef struct {
+    uint16_t on_hour;
+    uint16_t on_min;
+    uint16_t on_sec;
+    uint16_t off_hour;
+    uint16_t off_min;
+    uint16_t off_sec;
+} scheduled_window_t;
+
+typedef struct {
+    NvsConfigKey on_hour;
+    NvsConfigKey on_min;
+    NvsConfigKey on_sec;
+    NvsConfigKey off_hour;
+    NvsConfigKey off_min;
+    NvsConfigKey off_sec;
+} scheduled_slot_keys_t;
+
+static const scheduled_slot_keys_t s_sched_keys[SCHEDULE_SLOT_COUNT] = {
+    {NVS_CONFIG_COMMON_SCHEDULED_ON_HOUR,  NVS_CONFIG_COMMON_SCHEDULED_ON_MIN,  NVS_CONFIG_COMMON_SCHEDULED_ON_SEC,
+     NVS_CONFIG_COMMON_SCHEDULED_OFF_HOUR, NVS_CONFIG_COMMON_SCHEDULED_OFF_MIN, NVS_CONFIG_COMMON_SCHEDULED_OFF_SEC},
+    {NVS_CONFIG_COMMON_SCHEDULED1_ON_HOUR,  NVS_CONFIG_COMMON_SCHEDULED1_ON_MIN,  NVS_CONFIG_COMMON_SCHEDULED1_ON_SEC,
+     NVS_CONFIG_COMMON_SCHEDULED1_OFF_HOUR, NVS_CONFIG_COMMON_SCHEDULED1_OFF_MIN, NVS_CONFIG_COMMON_SCHEDULED1_OFF_SEC},
+    {NVS_CONFIG_COMMON_SCHEDULED2_ON_HOUR,  NVS_CONFIG_COMMON_SCHEDULED2_ON_MIN,  NVS_CONFIG_COMMON_SCHEDULED2_ON_SEC,
+     NVS_CONFIG_COMMON_SCHEDULED2_OFF_HOUR, NVS_CONFIG_COMMON_SCHEDULED2_OFF_MIN, NVS_CONFIG_COMMON_SCHEDULED2_OFF_SEC},
+    {NVS_CONFIG_COMMON_SCHEDULED3_ON_HOUR,  NVS_CONFIG_COMMON_SCHEDULED3_ON_MIN,  NVS_CONFIG_COMMON_SCHEDULED3_ON_SEC,
+     NVS_CONFIG_COMMON_SCHEDULED3_OFF_HOUR, NVS_CONFIG_COMMON_SCHEDULED3_OFF_MIN, NVS_CONFIG_COMMON_SCHEDULED3_OFF_SEC},
+    {NVS_CONFIG_COMMON_SCHEDULED4_ON_HOUR,  NVS_CONFIG_COMMON_SCHEDULED4_ON_MIN,  NVS_CONFIG_COMMON_SCHEDULED4_ON_SEC,
+     NVS_CONFIG_COMMON_SCHEDULED4_OFF_HOUR, NVS_CONFIG_COMMON_SCHEDULED4_OFF_MIN, NVS_CONFIG_COMMON_SCHEDULED4_OFF_SEC},
+    {NVS_CONFIG_COMMON_SCHEDULED5_ON_HOUR,  NVS_CONFIG_COMMON_SCHEDULED5_ON_MIN,  NVS_CONFIG_COMMON_SCHEDULED5_ON_SEC,
+     NVS_CONFIG_COMMON_SCHEDULED5_OFF_HOUR, NVS_CONFIG_COMMON_SCHEDULED5_OFF_MIN, NVS_CONFIG_COMMON_SCHEDULED5_OFF_SEC},
+};
+
+static bool has_any_scheduled_config(void)
+{
+    for (int i = 0; i < SCHEDULE_SLOT_COUNT; ++i) {
+        if (nvs_config_get_u16(s_sched_keys[i].on_hour) != 0 ||
+            nvs_config_get_u16(s_sched_keys[i].on_min) != 0 ||
+            nvs_config_get_u16(s_sched_keys[i].on_sec) != 0 ||
+            nvs_config_get_u16(s_sched_keys[i].off_hour) != 0 ||
+            nvs_config_get_u16(s_sched_keys[i].off_min) != 0 ||
+            nvs_config_get_u16(s_sched_keys[i].off_sec) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_scheduled_work_mode_enabled(void)
+{
+    return nvs_config_get_u16(NVS_CONFIG_COMMON_WORK_MODE) == 1 && has_any_scheduled_config();
+}
+
+static void load_active_frequency_voltage(GlobalState *GLOBAL_STATE, float *frequency_out, uint16_t *voltage_out)
+{
+    DeviceOperatingConfig device_cfg;
+    float frequency = 0.0f;
+    uint16_t voltage = 0;
+
+    memset(&device_cfg, 0, sizeof(device_cfg));
+    factory_settings_load_device_operating(&device_cfg);
+    frequency = device_cfg.asic_frequency_mhz;
+    voltage = device_cfg.asic_voltage_mv;
+
+    if (GLOBAL_STATE->SELF_TEST_MODULE.is_active) {
+        FinalTestConfig final_cfg;
+
+        memset(&final_cfg, 0, sizeof(final_cfg));
+        factory_settings_load_final(&final_cfg);
+
+        if (final_cfg.freq_mhz > 0.0f) {
+            frequency = final_cfg.freq_mhz;
+        }
+        if (final_cfg.voltage_mv > 0) {
+            voltage = final_cfg.voltage_mv;
+        }
+    }
+
+    if (frequency_out) {
+        *frequency_out = frequency;
+    }
+    if (voltage_out) {
+        *voltage_out = voltage;
+    }
+}
+
+static void read_scheduled_window(int index, scheduled_window_t *window)
+{
+    if (!window) {
+        return;
+    }
+
+    if (index < 0 || index >= SCHEDULE_SLOT_COUNT) {
+        memset(window, 0, sizeof(*window));
+        return;
+    }
+    window->on_hour = nvs_config_get_u16(s_sched_keys[index].on_hour);
+    window->on_min  = nvs_config_get_u16(s_sched_keys[index].on_min);
+    window->on_sec  = nvs_config_get_u16(s_sched_keys[index].on_sec);
+    window->off_hour = nvs_config_get_u16(s_sched_keys[index].off_hour);
+    window->off_min  = nvs_config_get_u16(s_sched_keys[index].off_min);
+    window->off_sec  = nvs_config_get_u16(s_sched_keys[index].off_sec);
+}
+
+static bool scheduled_window_valid(const scheduled_window_t *window)
+{
+    if (!window) {
+        return false;
+    }
+    if (window->on_hour >= 24 || window->off_hour >= 24 ||
+        window->on_min >= 60 || window->off_min >= 60 ||
+        window->on_sec >= 60 || window->off_sec >= 60) {
+        return false;
+    }
+    int on_sod = window->on_hour * 3600 + window->on_min * 60 + window->on_sec;
+    int off_sod = window->off_hour * 3600 + window->off_min * 60 + window->off_sec;
+    return on_sod != off_sod;
+}
+
+static bool second_crossed(int previous_sod, int now_sod, int target_sod)
+{
+    if (previous_sod < 0 || now_sod < 0 || target_sod < 0) {
+        return false;
+    }
+    if (previous_sod == now_sod) {
+        return false;
+    }
+    if (previous_sod < now_sod) {
+        return (target_sod > previous_sod && target_sod <= now_sod);
+    }
+    return (target_sod > previous_sod || target_sod <= now_sod);
+}
+
+static bool schedule_time_discontinuous(int previous_sod, int now_sod)
+{
+    if (previous_sod < 0 || now_sod < 0) {
+        return true;
+    }
+
+    int diff = now_sod - previous_sod;
+    if (diff < 0) {
+        diff = -diff;
+    }
+
+    return diff > SCHEDULE_TIME_JUMP_GUARD_SECONDS;
+}
+
+static bool parse_timezone_offset_seconds(const char *tz, int *offset_seconds)
+{
+    if (!offset_seconds) {
+        return false;
+    }
+    *offset_seconds = 0;
+    if (!tz || !*tz) {
+        return true;
+    }
+
+    if (strcasecmp(tz, "Asia/Shanghai") == 0 ||
+        strcasecmp(tz, "PRC") == 0 ||
+        strcasecmp(tz, "CST") == 0) {
+        *offset_seconds = 8 * 3600;
+        return true;
+    }
+
+    // Compatibility with BLE numeric timezone codes:
+    // 1..8 => UTC+1..+8, 9..16 => UTC-1..-8
+    bool all_digit = true;
+    for (const char *c = tz; *c; ++c) {
+        if (!isdigit((unsigned char)*c)) {
+            all_digit = false;
+            break;
+        }
+    }
+    if (all_digit) {
+        int code = atoi(tz);
+        if (code >= 1 && code <= 8) {
+            *offset_seconds = code * 3600;
+            return true;
+        }
+        if (code >= 9 && code <= 16) {
+            *offset_seconds = -(code - 8) * 3600;
+            return true;
+        }
+    }
+
+    const char *p = tz;
+    if (strncasecmp(p, "UTC", 3) == 0 || strncasecmp(p, "GMT", 3) == 0) {
+        p += 3;
+    }
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == '\0') {
+        *offset_seconds = 0;
+        return true;
+    }
+
+    int sign = 1;
+    if (*p == '+') {
+        sign = 1;
+        p++;
+    } else if (*p == '-') {
+        sign = -1;
+        p++;
+    } else {
+        return false;
+    }
+
+    char *endptr = NULL;
+    long hour = strtol(p, &endptr, 10);
+    if (endptr == p || hour < 0 || hour > 14) {
+        return false;
+    }
+    p = endptr;
+
+    long minute = 0;
+    if (*p == ':') {
+        p++;
+        minute = strtol(p, &endptr, 10);
+        if (endptr == p || minute < 0 || minute > 59) {
+            return false;
+        }
+        p = endptr;
+    } else if (*p != '\0') {
+        // Also accept HHMM (e.g. +0530)
+        if (isdigit((unsigned char)p[0]) && isdigit((unsigned char)p[1]) && p[2] == '\0') {
+            minute = (p[0] - '0') * 10 + (p[1] - '0');
+            if (minute > 59) {
+                return false;
+            }
+            p += 2;
+        } else {
+            return false;
+        }
+    }
+
+    if (*p != '\0') {
+        return false;
+    }
+
+    *offset_seconds = sign * (int)(hour * 3600 + minute * 60);
+    return true;
+}
+
+static bool is_time_in_window(int now_sod, int on_sod, int off_sod)
+{
+    if (on_sod == off_sod) {
+        return false;
+    }
+    if (on_sod < off_sod) {
+        return now_sod >= on_sod && now_sod < off_sod;
+    }
+    return (now_sod >= on_sod || now_sod < off_sod);
+}
+
+static bool scheduled_should_sleep_now(int now_sod)
+{
+    bool has_valid = false;
+    bool in_any_on = false;
+    bool in_any_off = false;
+    for (int i = 0; i < SCHEDULE_SLOT_COUNT; i++) {
+        scheduled_window_t window = {0};
+        read_scheduled_window(i, &window);
+        if (!scheduled_window_valid(&window)) {
+            continue;
+        }
+        has_valid = true;
+        int on_sod = window.on_hour * 3600 + window.on_min * 60 + window.on_sec;
+        int off_sod = window.off_hour * 3600 + window.off_min * 60 + window.off_sec;
+        if (is_time_in_window(now_sod, on_sod, off_sod)) {
+            in_any_on = true;
+        } else {
+            in_any_off = true;
+        }
+    }
+    // Rule:
+    // 1) If current time hits any ON window, keep/restore ON.
+    // 2) Else if in OFF window(s), keep/enter SLEEP.
+    if (in_any_on) {
+        return false;
+    }
+    if (in_any_off) {
+        return true;
+    }
+    return has_valid;
+}
+
+static int get_timezone_offset_seconds_cached(char *tz_buf, size_t tz_buf_len)
+{
+    static int cached_offset_seconds = 0;
+    static uint32_t last_read_ms = 0;
+    static char cached_tz[32] = "UTC";
+    static bool cache_initialized = false;
+
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+    if (cache_initialized && (now_ms - last_read_ms) < 10000U) {
+        if (tz_buf && tz_buf_len > 0) {
+            snprintf(tz_buf, tz_buf_len, "%s", cached_tz);
+        }
+        return cached_offset_seconds;
+    }
+
+    char *tz = nvs_config_get_string(NVS_CONFIG_COMMON_TIMEZONE);
+    if (tz && *tz) {
+        int parsed = 0;
+        if (parse_timezone_offset_seconds(tz, &parsed)) {
+            if (strcmp(cached_tz, tz) != 0 || parsed != cached_offset_seconds) {
+                ESP_LOGI(TAG, "scheduler timezone=%s offset=%d sec", tz, parsed);
+            }
+            cached_offset_seconds = parsed;
+            snprintf(cached_tz, sizeof(cached_tz), "%s", tz);
+        } else {
+            ESP_LOGW(TAG, "scheduler timezone parse failed: %s, fallback UTC", tz);
+            cached_offset_seconds = 0;
+            snprintf(cached_tz, sizeof(cached_tz), "%s", "UTC");
+        }
+    } else {
+        cached_offset_seconds = 0;
+        snprintf(cached_tz, sizeof(cached_tz), "%s", "UTC");
+    }
+    if (tz) {
+        free(tz);
+    }
+
+    cache_initialized = true;
+    last_read_ms = now_ms;
+
+    if (tz_buf && tz_buf_len > 0) {
+        snprintf(tz_buf, tz_buf_len, "%s", cached_tz);
+    }
+    return cached_offset_seconds;
+}
+
+static void log_scheduled_windows_once_per_minute(const struct tm *tm_now)
+{
+    static int last_minute_key = -1;
+    if (!tm_now) {
+        return;
+    }
+    int minute_key = tm_now->tm_year * 600000 + tm_now->tm_yday * 1440 + tm_now->tm_hour * 60 + tm_now->tm_min;
+    if (minute_key == last_minute_key) {
+        return;
+    }
+    last_minute_key = minute_key;
+
+    ESP_LOGI(TAG, "scheduler now=%04d-%02d-%02d %02d:%02d:%02d (wday=%d)",
+             tm_now->tm_year + 1900, tm_now->tm_mon + 1, tm_now->tm_mday,
+             tm_now->tm_hour, tm_now->tm_min, tm_now->tm_sec, tm_now->tm_wday);
+
+    for (int i = 0; i < SCHEDULE_SLOT_COUNT; ++i) {
+        scheduled_window_t window = {0};
+        read_scheduled_window(i, &window);
+        bool valid = scheduled_window_valid(&window);
+        ESP_LOGI(TAG, "scheduler slot=%d valid=%d on=%02u:%02u:%02u off=%02u:%02u:%02u",
+                 i, valid ? 1 : 0,
+                 window.on_hour, window.on_min, window.on_sec,
+                 window.off_hour, window.off_min, window.off_sec);
+    }
+}
+
+static void apply_sleep_state_from_scheduler(GlobalState *GLOBAL_STATE)
+{
+    if (!GLOBAL_STATE || GLOBAL_STATE->SYSTEM_MODULE.sleep_mode_active ||
+        GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update) {
+        return;
+    }
+
+    ESP_LOGI(TAG, "Scheduled OFF triggered, entering sleep mode");
+    SYSTEM_prepare_for_sleep(GLOBAL_STATE, false);
+}
+
+static void apply_power_on_from_scheduler(GlobalState *GLOBAL_STATE)
+{
+    if (!GLOBAL_STATE || !GLOBAL_STATE->SYSTEM_MODULE.sleep_mode_active ||
+        GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update) {
+        return;
+    }
+
+    ESP_LOGI(TAG, "Scheduled ON triggered, restarting system");
+    SYSTEM_prepare_for_power_on_restart(GLOBAL_STATE);
+
+    GLOBAL_STATE->POWER_MANAGEMENT_MODULE.fan_perc = 100;
+    if (Thermal_set_fan_percent(&GLOBAL_STATE->DEVICE_CONFIG, 1.0f) != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to set fan to 100%% before scheduled restart");
+    }
+    SYSTEM_restart_after_delay_ms(3000);
+}
+
+static void reconcile_scheduled_state_now_with_time(GlobalState *GLOBAL_STATE,
+                                                    const char *source,
+                                                    const struct tm *tm_now,
+                                                    int now_sod,
+                                                    const char *tz_name,
+                                                    int tz_offset_seconds)
+{
+    if (!GLOBAL_STATE || !tm_now || !tz_name) {
+        return;
+    }
+
+    SystemModule *sys_module = &GLOBAL_STATE->SYSTEM_MODULE;
+    if (!is_scheduled_work_mode_enabled()) {
+        ESP_LOGI(TAG, "scheduler reconcile skipped (%s): scheduled mode disabled or no slots", source ? source : "unknown");
+        return;
+    }
+    if (sys_module->lastClockSync <= 0) {
+        ESP_LOGW(TAG, "scheduler reconcile skipped (%s): clock not synced", source ? source : "unknown");
+        return;
+    }
+
+    bool should_sleep = scheduled_should_sleep_now(now_sod);
+    ESP_LOGI(TAG,
+             "scheduler reconcile (%s): now=%02d:%02d:%02d tz=%s(%d) should_sleep=%d current_sleep=%d",
+             source ? source : "unknown",
+             tm_now->tm_hour,
+             tm_now->tm_min,
+             tm_now->tm_sec,
+             tz_name,
+             tz_offset_seconds,
+             should_sleep ? 1 : 0,
+             sys_module->sleep_mode_active ? 1 : 0);
+
+    if (should_sleep && !sys_module->sleep_mode_active) {
+        apply_sleep_state_from_scheduler(GLOBAL_STATE);
+    } else if (!should_sleep && sys_module->sleep_mode_active) {
+        apply_power_on_from_scheduler(GLOBAL_STATE);
+    }
+}
+
+static void reconcile_scheduled_state_now(GlobalState *GLOBAL_STATE, const char *source)
+{
+    time_t now_utc = time(NULL);
+    char tz_name[32] = {0};
+    int tz_offset_seconds = get_timezone_offset_seconds_cached(tz_name, sizeof(tz_name));
+    time_t now = now_utc + tz_offset_seconds;
+    struct tm tm_now = {0};
+    gmtime_r(&now, &tm_now);
+    int now_sod = tm_now.tm_hour * 3600 + tm_now.tm_min * 60 + tm_now.tm_sec;
+
+    reconcile_scheduled_state_now_with_time(GLOBAL_STATE,
+                                            source,
+                                            &tm_now,
+                                            now_sod,
+                                            tz_name,
+                                            tz_offset_seconds);
+}
+
+bool POWER_MANAGEMENT_should_sleep_now(void)
+{
+    if (!is_scheduled_work_mode_enabled()) {
+        return false;
+    }
+
+    time_t now_utc = time(NULL);
+    char tz_name[32] = {0};
+    int tz_offset_seconds = get_timezone_offset_seconds_cached(tz_name, sizeof(tz_name));
+    time_t now = now_utc + tz_offset_seconds;
+    struct tm tm_now = {0};
+    gmtime_r(&now, &tm_now);
+    int now_sod = tm_now.tm_hour * 3600 + tm_now.tm_min * 60 + tm_now.tm_sec;
+
+    return scheduled_should_sleep_now(now_sod);
+}
+
+void POWER_MANAGEMENT_trigger_schedule_check(void * pvParameters)
+{
+    (void)pvParameters;
+    s_schedule_check_requested = true;
+    if (s_power_management_task_handle) {
+        xTaskNotifyGive(s_power_management_task_handle);
+    }
+}
 
 static float expected_hashrate(GlobalState * GLOBAL_STATE, float frequency)
 {
@@ -64,8 +549,9 @@ static float expected_hashrate(GlobalState * GLOBAL_STATE, float frequency)
 void POWER_MANAGEMENT_init_frequency(void * pvParameters)
 {
     GlobalState * GLOBAL_STATE = (GlobalState *) pvParameters;
+    float frequency = 0.0f;
 
-    float frequency = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
+    load_active_frequency_voltage(GLOBAL_STATE, &frequency, NULL);
 
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value = frequency;
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.expected_hashrate = expected_hashrate(GLOBAL_STATE, frequency);
@@ -80,6 +566,7 @@ void POWER_MANAGEMENT_task(void * pvParameters)
     ESP_LOGI(TAG, "Starting");
 
     GlobalState * GLOBAL_STATE = (GlobalState *) pvParameters;
+    s_power_management_task_handle = xTaskGetCurrentTaskHandle();
 
     PowerManagementModule * power_management = &GLOBAL_STATE->POWER_MANAGEMENT_MODULE;
     SystemModule * sys_module = &GLOBAL_STATE->SYSTEM_MODULE;
@@ -88,8 +575,14 @@ void POWER_MANAGEMENT_task(void * pvParameters)
     
     float last_asic_frequency = power_management->frequency_value;
 
-    pid_setPoint = (double)nvs_config_get_u16(NVS_CONFIG_TEMP_TARGET);
+    DeviceOperatingConfig device_cfg;
+    memset(&device_cfg, 0, sizeof(device_cfg));
+    factory_settings_load_device_operating(&device_cfg);
+    pid_setPoint = (double)device_cfg.temp_target_c;
     min_fan_pct = (double)nvs_config_get_u16(NVS_CONFIG_MIN_FAN_SPEED);
+    power_management->target_temp = (float)pid_setPoint;
+    power_management->min_duty = (uint16_t)min_fan_pct;
+    power_management->auto_ctrl = nvs_config_get_bool(NVS_CONFIG_AUTO_FAN_SPEED);
 
     // Initialize PID controller with pid_d_startup and PID_REVERSE directly
     pid_init(&pid, &pid_input, &pid_output, &pid_setPoint, pid_p, pid_i, pid_d_startup, PID_P_ON_E, PID_REVERSE);
@@ -102,14 +595,150 @@ void POWER_MANAGEMENT_task(void * pvParameters)
 
     uint16_t last_known_asic_voltage = 0;
     float last_known_asic_frequency = 0.0;
+    bool last_sleep_mode = false;
+    int last_on_day_key[SCHEDULE_SLOT_COUNT] = {-1, -1, -1, -1, -1, -1};
+    int last_off_day_key[SCHEDULE_SLOT_COUNT] = {-1, -1, -1, -1, -1, -1};
+    int previous_sod = -1;
+    uint32_t unsynced_log_tick = 0;
 
     while (1) {
+        /* RESET_BOOT-based power gating removed. */
+
+        if (s_schedule_check_requested) {
+            s_schedule_check_requested = false;
+            reconcile_scheduled_state_now(GLOBAL_STATE, "api_trigger_async");
+        }
+
+        if (is_scheduled_work_mode_enabled() && sys_module->lastClockSync > 0) {
+            time_t now_utc = time(NULL);
+            char tz_name[32] = {0};
+            int tz_offset_seconds = get_timezone_offset_seconds_cached(tz_name, sizeof(tz_name));
+            time_t now = now_utc + tz_offset_seconds;
+            struct tm tm_now = {0};
+            gmtime_r(&now, &tm_now);
+            int day_key = tm_now.tm_year * 1000 + tm_now.tm_yday;
+            int now_sod = tm_now.tm_hour * 3600 + tm_now.tm_min * 60 + tm_now.tm_sec;
+            log_scheduled_windows_once_per_minute(&tm_now);
+
+            reconcile_scheduled_state_now_with_time(GLOBAL_STATE,
+                                                    "periodic",
+                                                    &tm_now,
+                                                    now_sod,
+                                                    tz_name,
+                                                    tz_offset_seconds);
+
+            if (previous_sod >= 0) {
+                if (schedule_time_discontinuous(previous_sod, now_sod)) {
+                    ESP_LOGW(TAG,
+                             "scheduler edge-detect skipped due to time jump prev_sod=%d now_sod=%d",
+                             previous_sod,
+                             now_sod);
+                    previous_sod = now_sod;
+                } else {
+                bool trigger_off = false;
+                bool trigger_on = false;
+                for (int i = 0; i < SCHEDULE_SLOT_COUNT; i++) {
+                    scheduled_window_t window = {0};
+                    read_scheduled_window(i, &window);
+                    if (!scheduled_window_valid(&window)) {
+                        continue;
+                    }
+
+                    int on_sod = window.on_hour * 3600 + window.on_min * 60 + window.on_sec;
+                    int off_sod = window.off_hour * 3600 + window.off_min * 60 + window.off_sec;
+
+                    if (second_crossed(previous_sod, now_sod, off_sod) && last_off_day_key[i] != day_key) {
+                        ESP_LOGI(TAG, "scheduler hit OFF slot=%d prev_sod=%d now_sod=%d target=%d tz=%s(%d)",
+                                 i, previous_sod, now_sod, off_sod, tz_name, tz_offset_seconds);
+                        trigger_off = true;
+                        last_off_day_key[i] = day_key;
+                    }
+                    if (second_crossed(previous_sod, now_sod, on_sod) && last_on_day_key[i] != day_key) {
+                        ESP_LOGI(TAG, "scheduler hit ON slot=%d prev_sod=%d now_sod=%d target=%d tz=%s(%d)",
+                                 i, previous_sod, now_sod, on_sod, tz_name, tz_offset_seconds);
+                        trigger_on = true;
+                        last_on_day_key[i] = day_key;
+                    }
+                }
+
+                if (trigger_off) {
+                    apply_sleep_state_from_scheduler(GLOBAL_STATE);
+                } else if (trigger_on) {
+                    apply_power_on_from_scheduler(GLOBAL_STATE);
+                }
+                }
+            }
+            previous_sod = now_sod;
+        } else {
+            if (nvs_config_get_u16(NVS_CONFIG_COMMON_WORK_MODE) == 1 && sys_module->lastClockSync == 0) {
+                uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+                if ((now_ms - unsynced_log_tick) >= 30000U) {
+                    ESP_LOGW(TAG, "scheduler waiting clock sync (work_mode=scheduled, lastClockSync=0)");
+                    unsynced_log_tick = now_ms;
+                }
+            }
+            previous_sod = -1;
+        }
 
         // Refresh PID setpoint from NVS in case it was changed via API
-        pid_setPoint = (double)nvs_config_get_u16(NVS_CONFIG_TEMP_TARGET);
+        memset(&device_cfg, 0, sizeof(device_cfg));
+        factory_settings_load_device_operating(&device_cfg);
+        pid_setPoint = (double)device_cfg.temp_target_c;
+        power_management->target_temp = (float)pid_setPoint;
+        power_management->min_duty = nvs_config_get_u16(NVS_CONFIG_MIN_FAN_SPEED);
+        power_management->auto_ctrl = nvs_config_get_bool(NVS_CONFIG_AUTO_FAN_SPEED);
+        bool sleep_mode = power_management->disabled || sys_module->sleep_mode_active;
 
         power_management->voltage = Power_get_input_voltage(GLOBAL_STATE);
+        power_management->core_voltage_mv = VCORE_get_voltage_mv(GLOBAL_STATE);
+        power_management->current = Power_get_current(GLOBAL_STATE);
         power_management->power = Power_get_power(GLOBAL_STATE);
+
+        if (sleep_mode) {
+            if (!last_sleep_mode && sys_module->sleep_fan_fullspeed_time_ms <= 0) {
+                sys_module->sleep_fan_fullspeed_time_ms = 30000;
+            }
+
+            if (sys_module->sleep_fan_fullspeed_time_ms > 0) {
+                if (sys_module->control_enable) {
+                    sys_module->control_enable = false;
+                    ESP_LOGI(TAG, "control_enable -> false (source=sleep cooldown)");
+                }
+                power_management->fan_perc = 100;
+                if (Thermal_set_fan_percent(&GLOBAL_STATE->DEVICE_CONFIG, 1.0f) != ESP_OK) {
+                    exit(EXIT_FAILURE);
+                }
+                sys_module->sleep_fan_fullspeed_time_ms -= POLL_RATE;
+                if (sys_module->sleep_fan_fullspeed_time_ms < 0) {
+                    sys_module->sleep_fan_fullspeed_time_ms = 0;
+                }
+            } else {
+                if (!sys_module->control_enable && !sys_module->is_firmware_update) {
+                    sys_module->control_enable = true;
+                    ESP_LOGI(TAG, "control_enable -> true (source=sleep steady)");
+                }
+                uint16_t min_fan = power_management->min_duty;
+                power_management->fan_perc = min_fan;
+                if (Thermal_set_fan_percent(&GLOBAL_STATE->DEVICE_CONFIG, min_fan / 100.0f) != ESP_OK) {
+                    exit(EXIT_FAILURE);
+                }
+            }
+
+            // Keep telemetry real-time in sleep mode as well.
+            power_management->fan_rpm = Thermal_get_fan_speed(&GLOBAL_STATE->DEVICE_CONFIG);
+            power_management->fan2_rpm = Thermal_get_fan2_speed(&GLOBAL_STATE->DEVICE_CONFIG);
+            power_management->chip_temp_avg = Thermal_get_chip_temp(GLOBAL_STATE);
+            power_management->chip_temp2_avg = Thermal_get_chip_temp2(GLOBAL_STATE);
+            power_management->vr_temp = Power_get_vreg_temp(GLOBAL_STATE);
+
+            last_sleep_mode = true;
+            vTaskDelay(POLL_RATE / portTICK_PERIOD_MS);
+            continue;
+        }
+        if (last_sleep_mode) {
+            sys_module->sleep_fan_fullspeed_time_ms = 0;
+            last_sleep_mode = false;
+        }
 
         power_management->fan_rpm = Thermal_get_fan_speed(&GLOBAL_STATE->DEVICE_CONFIG);
         power_management->fan2_rpm = Thermal_get_fan2_speed(&GLOBAL_STATE->DEVICE_CONFIG);
@@ -121,7 +750,7 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             power_management->chip_temp_avg > THROTTLE_TEMP
             || power_management->chip_temp2_avg > THROTTLE_TEMP;
         
-        if ((power_management->vr_temp > TPS546_THROTTLE_TEMP || asic_overheat) && (power_management->frequency_value > 50 || power_management->voltage > 1000)) {
+        if (!power_management->disabled && (power_management->vr_temp > TPS546_THROTTLE_TEMP || asic_overheat) && (power_management->frequency_value > 50 || power_management->voltage > 1000)) {
             if (power_management->chip_temp2_avg > 0) {
                 ESP_LOGE(TAG, "OVERHEAT! VR: %fC ASIC1: %fC ASIC2: %fC", power_management->vr_temp, power_management->chip_temp_avg, power_management->chip_temp2_avg);
             } else {
@@ -135,11 +764,15 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             ESP_LOGI(TAG, "Setting RST pin to low due to overheat condition");
             ESP_ERROR_CHECK(asic_hold_reset_low());
 
-            last_known_asic_voltage = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
-            last_known_asic_frequency = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
+            memset(&device_cfg, 0, sizeof(device_cfg));
+            factory_settings_load_device_operating(&device_cfg);
+            last_known_asic_voltage = device_cfg.asic_voltage_mv;
+            last_known_asic_frequency = device_cfg.asic_frequency_mhz;
+
             nvs_config_set_bool(NVS_CONFIG_AUTO_FAN_SPEED, false);
             nvs_config_set_u16(NVS_CONFIG_MANUAL_FAN_SPEED, 100);
             nvs_config_set_bool(NVS_CONFIG_OVERHEAT_MODE, true);
+            sys_module->overheat_mode = true;
             ESP_LOGW(TAG, "Entering safe mode due to overheat condition. System operation halted.");
             
             // Note: ASIC temperature readings are invalid when ASIC is powered down (returns -1)
@@ -177,8 +810,9 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             uint16_t reduced_voltage = last_known_asic_voltage > ASIC_REDUCTION ? last_known_asic_voltage - ASIC_REDUCTION : 1000;
             float reduced_asic_frequency = last_known_asic_frequency > ASIC_REDUCTION ? last_known_asic_frequency - ASIC_REDUCTION : 400.0;
             
-            nvs_config_set_u16(NVS_CONFIG_ASIC_VOLTAGE, reduced_voltage);
-            nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, reduced_asic_frequency);
+            device_cfg.asic_voltage_mv = reduced_voltage;
+            device_cfg.asic_frequency_mhz = reduced_asic_frequency;
+            factory_settings_save_device_frequency_voltage(&device_cfg);
             
             ESP_LOGI(TAG, "Restoring core voltage to %umV = %.3fV (reduced from %umV = %.3fV)...",
                      reduced_voltage, reduced_voltage/1000.0, last_known_asic_voltage, last_known_asic_voltage/1000.0);
@@ -202,13 +836,12 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             
             if (chip_count > 0) {
                 // Frequency reduction will now be applied by normal power management loop
-                nvs_config_set_bool(NVS_CONFIG_OVERHEAT_MODE, false);
                 ESP_LOGI(TAG, "Resuming normal operation. Reduced frequency (%.0f MHz) will be applied automatically.", reduced_asic_frequency);
             }
         }
 
         //enable the PID auto control for the FAN if set
-        if (nvs_config_get_bool(NVS_CONFIG_AUTO_FAN_SPEED)) {
+        if (power_management->auto_ctrl) {
             if (power_management->chip_temp_avg >= 0) { // Ignore invalid temperature readings (-1)
                 if (power_management->chip_temp2_avg > power_management->chip_temp_avg) {
                     pid_input = power_management->chip_temp2_avg;
@@ -282,16 +915,18 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             }
         }
 
-        uint16_t core_voltage = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
-        float asic_frequency = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
+        uint16_t core_voltage = 0;
+        float asic_frequency = 0.0f;
+        load_active_frequency_voltage(GLOBAL_STATE, &asic_frequency, &core_voltage);
 
-        if (core_voltage != last_core_voltage) {
+
+        if (!power_management->disabled && core_voltage != last_core_voltage) {
             ESP_LOGI(TAG, "setting new vcore voltage to %umV", core_voltage);
             VCORE_set_voltage(GLOBAL_STATE, (double) core_voltage / 1000.0);
             last_core_voltage = core_voltage;
         }
 
-        if (asic_frequency != last_asic_frequency) {
+        if (!power_management->disabled && asic_frequency != last_asic_frequency) {
             ESP_LOGI(TAG, "New ASIC frequency requested: %g MHz (current: %g MHz)", asic_frequency, last_asic_frequency);
             
             bool success = ASIC_set_frequency(GLOBAL_STATE, asic_frequency);
@@ -314,7 +949,8 @@ void POWER_MANAGEMENT_task(void * pvParameters)
 
         VCORE_check_fault(GLOBAL_STATE);
 
-        // looper:
-        vTaskDelay(POLL_RATE / portTICK_PERIOD_MS);
+        // looper: wake up early if explicit schedule-check was requested
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(POLL_RATE));
     }
+
 }

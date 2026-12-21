@@ -63,6 +63,71 @@ menu "Bitaxe Configuration"
         default 250
         help
             The BM1397 hash frequency
+
+    config FACTORY_USB_SERIAL_ENABLED
+        bool "Enable factory USB serial on normal boot"
+        default n
+        help
+            When enabled, the USB serial/JTAG factory command channel is initialized
+            during normal boot. Disable this to keep the factory serial channel closed
+            unless the device explicitly enters self-test/production-test flow.
+
+    config EFUSE_BACKFILL_ONLY
+        bool "Boot into eFuse backfill-only recovery mode"
+        default n
+        help
+            When enabled, firmware first runs SN eFuse/NVS synchronization, then
+            forces entry into factory self-test and waits at the production-test
+            start signal stage. This is intended only for a dedicated recovery
+            image used to backfill SN into eFuse before reflashing the normal
+            firmware.
+
+    config BOARD_POWER_INPUT_ADC_DETECT_ENABLED
+        bool "Enable GPIO6 ADC board version detect"
+        default n
+        help
+            When enabled, firmware samples GPIO6 / ADC1_CH5 during boot and
+            maps the stable voltage to an HW_VERSION_x slot in 200mV steps.
+            The detected slot is appended to reported hardware version only;
+            it does not select the runtime board version and does not rewrite
+            the board version in NVS.
+
+    config TPS546_DEBUG_SNAPSHOTS
+        bool "Enable full TPS546 register snapshots"
+        default y if LOG_DEFAULT_LEVEL_INFO || LOG_DEFAULT_LEVEL_DEBUG || LOG_DEFAULT_LEVEL_VERBOSE
+        default n
+        help
+            Capture full TPS546 register snapshots around initialization,
+            output changes, and faults. Snapshot failures are diagnostic only
+            and never change regulator startup or runtime behavior.
+
+    config EMC2101_700HZ_PWM
+        bool "Enable EMC2101/CTF2301B 700Hz fan PWM mode"
+        default n
+        help
+            When enabled, configure EMC2101-compatible fan controllers for
+            low-speed-clock PWM near 700Hz and map fan percent to the effective
+            PWM_F-based duty range. This mode takes priority over the 5.8kHz
+            and 7.2kHz modes if multiple test modes are enabled.
+
+    config EMC2101_5K8_PWM
+        bool "Enable EMC2101/CTF2301B 5.8kHz fan PWM mode"
+        default n
+        help
+            When enabled, configure EMC2101-compatible fan controllers for
+            approximately 5.8kHz PWM and map fan percent to the effective
+            PWM_F-based duty range. This mode takes priority over the 7.2kHz
+            mode if both modes are enabled.
+
+    config EMC2101_7K2_PWM
+        bool "Enable EMC2101/CTF2301B 7.2kHz fan PWM mode"
+        default n
+        help
+            When enabled, configure EMC2101-compatible fan controllers for
+            approximately 7.2kHz PWM and map fan percent to the effective
+            PWM_F-based duty range. When disabled, keep the legacy behavior:
+            use the controller default PWM frequency and the historical
+            63-step fan setting mapping.
 endmenu
 
 menu "Stratum Configuration"

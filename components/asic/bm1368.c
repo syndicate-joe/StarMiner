@@ -41,7 +41,8 @@ static const register_type_t REGISTER_MAP[] = {
     [0x89] = REGISTER_DOMAIN_1_COUNT,
     [0x8A] = REGISTER_DOMAIN_2_COUNT,
     [0x8B] = REGISTER_DOMAIN_3_COUNT,
-    [0x8C] = REGISTER_TOTAL_COUNT
+    [0x8C] = REGISTER_TOTAL_COUNT,
+    [0x90] = REGISTER_NONCE_TOTAL_COUNT_90
 };
 
 typedef struct __attribute__((__packed__))

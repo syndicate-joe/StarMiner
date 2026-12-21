@@ -49,6 +49,9 @@ typedef struct
     uint32_t version;
     uint32_t target;
     uint32_t ntime;
+    uint32_t block_height;
+    bool has_block_height;
+    bool is_other_coin; // Local pool metadata, not supplied by the Stratum server.
 } mining_notify;
 
 typedef struct

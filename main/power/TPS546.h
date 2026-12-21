@@ -23,8 +23,6 @@
 
 #define TPS546_INIT_PHASE 0xFF  /* default phase register value from TPS546 datasheet */
 
-#define TPS546_INIT_FREQUENCY 650  /* KHz */
-
 typedef struct
 {
   /* vin voltage */
@@ -167,12 +165,42 @@ typedef struct
 #define TPS546_STATUS_MFR_BCX     0x04 //bit 2 - A BCX fault event has occurred.
 #define TPS546_STATUS_MFR_SYNC    0x02 //bit 1 - A SYNC fault has been detected.
 
+typedef struct {
+  uint64_t updated_ms;
+  bool status_word_valid;
+  uint16_t status_word;
+  bool status_byte_valid;
+  uint8_t status_byte;
+  bool status_vout_valid;
+  uint8_t status_vout;
+  bool status_iout_valid;
+  uint8_t status_iout;
+  bool status_input_valid;
+  uint8_t status_input;
+  bool status_temperature_valid;
+  uint8_t status_temperature;
+  bool status_cml_valid;
+  uint8_t status_cml;
+  bool status_mfr_specific_valid;
+  uint8_t status_mfr_specific;
+  bool status_other_valid;
+  uint8_t status_other;
+} tps546_status_snapshot_t;
+
+typedef enum {
+  TPS546_SNAPSHOT_POR_CONFIG_BEFORE_WRITE,
+  TPS546_SNAPSHOT_CONFIG_AFTER_WRITE,
+  TPS546_SNAPSHOT_PRE_VOUT_ENABLE,
+  TPS546_SNAPSHOT_POST_VOUT_ENABLE,
+  TPS546_SNAPSHOT_POST_VOUT_ENABLE_FAILED,
+  TPS546_SNAPSHOT_FAULT_FIRST_EDGE,
+} tps546_snapshot_stage_t;
+
 
 /* public functions */
-esp_err_t TPS546_init(TPS546_CONFIG config);
+esp_err_t TPS546_init(TPS546_CONFIG config, bool apply_ovf_fix);
 
 void TPS546_read_mfr_info(uint8_t *);
-void TPS546_write_entire_config(void);
 int TPS546_get_frequency(void);
 void TPS546_set_frequency(int);
 int TPS546_get_temperature(void);
@@ -183,8 +211,10 @@ esp_err_t TPS546_set_vout(float volts);
 void TPS546_show_voltage_settings(void);
 void TPS546_print_status(void);
 
-esp_err_t TPS546_check_status(GlobalState * GLOBAL_STATE);
+esp_err_t TPS546_check_status(GlobalState * GLOBAL_STATE, uint16_t *out_status);
 esp_err_t TPS546_clear_faults(void);
+bool TPS546_get_status_snapshot(tps546_status_snapshot_t *out);
+bool TPS546_log_register_snapshot(tps546_snapshot_stage_t stage, float requested_vout);
 
 const char* TPS546_get_error_message(void); //Get the current TPS error message
 

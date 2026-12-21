@@ -9,8 +9,10 @@
 #include "nvs_config.h"
 #include "stratum_task.h"
 #include "work_queue.h"
+#include "mining.h"
 #include "esp_wifi.h"
 #include <esp_sntp.h>
+#include <inttypes.h>
 #include <time.h>
 #include <sys/time.h>
 #include "esp_timer.h"
@@ -66,6 +68,42 @@ typedef struct {
     int ip_protocol;
     char host_ip[INET6_ADDRSTRLEN + 16];  // IPv6 address + zone identifier (e.g., "fe80::1%wlan0")
 } stratum_connection_info_t;
+
+static uint64_t stratum_now_ms(void)
+{
+    return (uint64_t)(esp_timer_get_time() / 1000ULL);
+}
+
+static void stratum_mark_pool_error(GlobalState *GLOBAL_STATE, const char *reason)
+{
+    if (!GLOBAL_STATE) {
+        return;
+    }
+    GLOBAL_STATE->SYSTEM_MODULE.pool_connected = false;
+    GLOBAL_STATE->SYSTEM_MODULE.last_pool_error_ms = stratum_now_ms();
+    GLOBAL_STATE->SYSTEM_MODULE.pool_error_count++;
+    ESP_LOGW(TAG, "pool health: error reason=%s count=%lu",
+             reason ? reason : "unknown",
+             (unsigned long)GLOBAL_STATE->SYSTEM_MODULE.pool_error_count);
+}
+
+static void stratum_mark_pool_connected(GlobalState *GLOBAL_STATE)
+{
+    if (!GLOBAL_STATE) {
+        return;
+    }
+    GLOBAL_STATE->SYSTEM_MODULE.pool_connected = true;
+}
+
+static void stratum_mark_pool_rx(GlobalState *GLOBAL_STATE)
+{
+    if (!GLOBAL_STATE) {
+        return;
+    }
+    GLOBAL_STATE->SYSTEM_MODULE.pool_connected = true;
+    GLOBAL_STATE->SYSTEM_MODULE.last_pool_rx_ms = stratum_now_ms();
+    GLOBAL_STATE->SYSTEM_MODULE.pool_error_count = 0;
+}
 
 static esp_err_t resolve_stratum_address(const char *hostname, uint16_t port, stratum_connection_info_t *conn_info)
 {
@@ -242,8 +280,11 @@ void cleanQueue(GlobalState * GLOBAL_STATE) {
 
     pthread_mutex_lock(&GLOBAL_STATE->valid_jobs_lock);
     ASIC_jobs_queue_clear(&GLOBAL_STATE->ASIC_jobs_queue);
-    for (int i = 0; i < 128; i = i + 4) {
-        GLOBAL_STATE->valid_jobs[i] = 0;
+    /* valid_jobs may not be allocated yet (ASIC_task initializes it). Guard against NULL. */
+    if (GLOBAL_STATE->valid_jobs) {
+        for (int i = 0; i < 128; i += 4) {
+            GLOBAL_STATE->valid_jobs[i] = 0;
+        }
     }
     pthread_mutex_unlock(&GLOBAL_STATE->valid_jobs_lock);
 }
@@ -256,11 +297,69 @@ void stratum_reset_uid(GlobalState * GLOBAL_STATE)
 
 void stratum_close_connection(GlobalState * GLOBAL_STATE)
 {
-    ESP_LOGE(TAG, "Shutting down socket and restarting...");
-    esp_transport_close(GLOBAL_STATE->transport);
-    GLOBAL_STATE->transport = NULL;
+    pthread_mutex_lock(&GLOBAL_STATE->transport_lock);
+    if (GLOBAL_STATE->transport != NULL) {
+        ESP_LOGI(TAG, "Closing stratum transport");
+        esp_transport_close(GLOBAL_STATE->transport);
+    }
+    pthread_mutex_unlock(&GLOBAL_STATE->transport_lock);
+    GLOBAL_STATE->SYSTEM_MODULE.pool_connected = false;
     cleanQueue(GLOBAL_STATE);
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
+}
+
+static void make_timeout_abs_timespec(uint32_t timeout_ms, struct timespec *ts)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+
+    ts->tv_sec = tv.tv_sec + (time_t)(timeout_ms / 1000);
+    ts->tv_nsec = (long)tv.tv_usec * 1000L + (long)(timeout_ms % 1000) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec += 1;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
+bool stratum_close_connection_for_upgrade(GlobalState *GLOBAL_STATE, uint32_t timeout_ms)
+{
+    if (!GLOBAL_STATE) {
+        return false;
+    }
+
+    struct timespec timeout_at;
+    make_timeout_abs_timespec(timeout_ms, &timeout_at);
+
+    int rc = pthread_mutex_timedlock(&GLOBAL_STATE->transport_lock, &timeout_at);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Timed out waiting for stratum transport lock before upgrade rc=%d timeout=%" PRIu32 "ms",
+                 rc, timeout_ms);
+        GLOBAL_STATE->SYSTEM_MODULE.pool_connected = false;
+        return false;
+    }
+
+    if (GLOBAL_STATE->transport != NULL) {
+        ESP_LOGI(TAG, "Closing stratum transport for upgrade");
+        esp_transport_close(GLOBAL_STATE->transport);
+    }
+    pthread_mutex_unlock(&GLOBAL_STATE->transport_lock);
+    GLOBAL_STATE->SYSTEM_MODULE.pool_connected = false;
+    return true;
+}
+
+static void stratum_destroy_connection(GlobalState * GLOBAL_STATE)
+{
+    pthread_mutex_lock(&GLOBAL_STATE->transport_lock);
+    esp_transport_handle_t transport = GLOBAL_STATE->transport;
+    GLOBAL_STATE->transport = NULL;
+    pthread_mutex_unlock(&GLOBAL_STATE->transport_lock);
+
+    if (transport != NULL) {
+        ESP_LOGI(TAG, "Destroying stratum transport");
+        esp_transport_close(transport);
+        esp_transport_destroy(transport);
+    }
+    GLOBAL_STATE->SYSTEM_MODULE.pool_connected = false;
+    cleanQueue(GLOBAL_STATE);
 }
 
 void stratum_primary_heartbeat(void * pvParameters)
@@ -272,6 +371,12 @@ void stratum_primary_heartbeat(void * pvParameters)
 
     while (1)
     {
+        if (GLOBAL_STATE->SYSTEM_MODULE.sleep_mode_active) {
+            ESP_LOGI(TAG, "OTA sleep active, primary heartbeat task exit");
+            vTaskDelete(NULL);
+            return;
+        }
+
         if (GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback == false) {
             vTaskDelay(10000 / portTICK_PERIOD_MS);
             continue;
@@ -305,6 +410,7 @@ void stratum_primary_heartbeat(void * pvParameters)
         if (err != ESP_OK) {
             ESP_LOGD(TAG, "Heartbeat. Failed connect check: %s:%d (errno %d: %s)", primary_stratum_url, primary_stratum_port, err, strerror(err));
             esp_transport_close(transport);
+            esp_transport_destroy(transport);
             vTaskDelay(60000 / portTICK_PERIOD_MS);
             continue;
         }
@@ -320,6 +426,7 @@ void stratum_primary_heartbeat(void * pvParameters)
         int bytes_received = esp_transport_read(transport, recv_buffer, BUFFER_SIZE - 1, TRANSPORT_TIMEOUT_MS); 
 
         esp_transport_close(transport);
+        esp_transport_destroy(transport);
 
         if (bytes_received == -1)  {
             vTaskDelay(60000 / portTICK_PERIOD_MS);
@@ -337,7 +444,7 @@ void stratum_primary_heartbeat(void * pvParameters)
     }
 }
 
-static void decode_mining_notification(GlobalState * GLOBAL_STATE, const mining_notify *mining_notification)
+static void decode_mining_notification(GlobalState * GLOBAL_STATE, mining_notify *mining_notification)
 {
     double network_difficulty = networkDifficulty(mining_notification->target);
     GLOBAL_STATE->network_nonce_diff = (uint64_t) network_difficulty;
@@ -351,19 +458,14 @@ static void decode_mining_notification(GlobalState * GLOBAL_STATE, const mining_
 
     uint8_t scriptsig_len;
     hex2bin(mining_notification->coinbase_1 + (coinbase_1_offset * 2), &scriptsig_len, 1);
-    coinbase_1_offset++;
-
-    if (coinbase_1_len < coinbase_1_offset) return;
-    
-    uint8_t block_height_len;
-    hex2bin(mining_notification->coinbase_1 + (coinbase_1_offset * 2), &block_height_len, 1);
-    coinbase_1_offset++;
-
-    if (coinbase_1_len < coinbase_1_offset || block_height_len == 0 || block_height_len > 4) return;
 
     uint32_t block_height = 0;
-    hex2bin(mining_notification->coinbase_1 + (coinbase_1_offset * 2), (uint8_t *)&block_height, block_height_len);
-    coinbase_1_offset += block_height_len;
+    uint8_t block_height_len = 0;
+    uint32_t payload_offset = 0;
+    if (!mining_parse_coinbase_height(mining_notification->coinbase_1, &block_height, &payload_offset, &block_height_len)) return;
+    mining_notification->block_height = block_height;
+    mining_notification->has_block_height = true;
+    coinbase_1_offset = (int)payload_offset;
 
     if (block_height != GLOBAL_STATE->block_height) {
         ESP_LOGI(TAG, "Block height %d", block_height);
@@ -431,11 +533,27 @@ void stratum_task(void * pvParameters)
     STRATUM_V1_initialize_buffer();
     int retry_attempts = 0;
     int retry_critical_attempts = 0;
+    bool sleep_paused = false;
 
     xTaskCreateWithCaps(stratum_primary_heartbeat, "stratum primary heartbeat", 8192, pvParameters, 1, NULL, MALLOC_CAP_SPIRAM);
 
     ESP_LOGI(TAG, "Opening connection to pool: %s:%d", stratum_url, port);
     while (1) {
+        if (GLOBAL_STATE->SYSTEM_MODULE.sleep_mode_active) {
+            GLOBAL_STATE->SYSTEM_MODULE.pool_connection_info[0] = '\0';
+            snprintf(GLOBAL_STATE->SYSTEM_MODULE.pool_connection_info,
+                     sizeof(GLOBAL_STATE->SYSTEM_MODULE.pool_connection_info),
+                     "%s", "Sleep");
+            stratum_destroy_connection(GLOBAL_STATE);
+            ESP_LOGI(TAG, "Sleep mode active, stratum task exit");
+            vTaskDelete(NULL);
+            return;
+        }
+        if (sleep_paused) {
+            ESP_LOGI(TAG, "Sleep mode cleared, stratum resume");
+            sleep_paused = false;
+        }
+
         if (!is_wifi_connected()) {
             ESP_LOGI(TAG, "WiFi disconnected, attempting to reconnect...");
             vTaskDelay(10000 / portTICK_PERIOD_MS);
@@ -467,7 +585,10 @@ void stratum_task(void * pvParameters)
             retry_attempts = 0;
         }
 
-        stratum_url = GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback ? GLOBAL_STATE->SYSTEM_MODULE.fallback_pool_url : GLOBAL_STATE->SYSTEM_MODULE.pool_url;
+        bool connection_is_fallback = GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback;
+        bool connection_is_other_coin = connection_is_fallback
+            ? GLOBAL_STATE->SYSTEM_MODULE.fallback_pool_is_other_coin : GLOBAL_STATE->SYSTEM_MODULE.pool_is_other_coin;
+        stratum_url = connection_is_fallback ? GLOBAL_STATE->SYSTEM_MODULE.fallback_pool_url : GLOBAL_STATE->SYSTEM_MODULE.pool_url;
         port = GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback ? GLOBAL_STATE->SYSTEM_MODULE.fallback_pool_port : GLOBAL_STATE->SYSTEM_MODULE.pool_port;
         extranonce_subscribe = GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback ? GLOBAL_STATE->SYSTEM_MODULE.fallback_pool_extranonce_subscribe : GLOBAL_STATE->SYSTEM_MODULE.pool_extranonce_subscribe;
         difficulty = GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback ? GLOBAL_STATE->SYSTEM_MODULE.fallback_pool_difficulty : GLOBAL_STATE->SYSTEM_MODULE.pool_difficulty;
@@ -475,6 +596,7 @@ void stratum_task(void * pvParameters)
         stratum_connection_info_t conn_info;
         if (resolve_stratum_address(stratum_url, port, &conn_info) != ESP_OK) {
             ESP_LOGE(TAG, "Address resolution failed for %s", stratum_url);
+            stratum_mark_pool_error(GLOBAL_STATE, "resolve failed");
             retry_attempts++;
             vTaskDelay(1000 / portTICK_PERIOD_MS);
             continue;
@@ -490,6 +612,7 @@ void stratum_task(void * pvParameters)
         // Check if transport was initialized
         if(GLOBAL_STATE->transport == NULL) {
             ESP_LOGE(TAG, "Transport initialization failed.");
+            stratum_mark_pool_error(GLOBAL_STATE, "transport init failed");
             if (++retry_critical_attempts > MAX_CRITICAL_RETRY_ATTEMPTS) {
                 ESP_LOGE(TAG, "Max retry attempts reached, restarting...");
                 esp_restart();
@@ -504,12 +627,13 @@ void stratum_task(void * pvParameters)
         if (ret != ESP_OK) {
             retry_attempts ++;
             ESP_LOGE(TAG, "Transport unable to connect to %s:%d (errno %d). Attempt: %d", stratum_url, port, ret, retry_attempts);
-            // close the transport
-            esp_transport_close(GLOBAL_STATE->transport);
+            stratum_mark_pool_error(GLOBAL_STATE, "connect failed");
+            stratum_destroy_connection(GLOBAL_STATE);
             // instead of restarting, retry this every 5 seconds
             vTaskDelay(5000 / portTICK_PERIOD_MS);
             continue;
         }
+        stratum_mark_pool_connected(GLOBAL_STATE);
 
         set_socket_options(GLOBAL_STATE->transport);
 
@@ -550,13 +674,23 @@ void stratum_task(void * pvParameters)
         GLOBAL_STATE->abandon_work = 0;
 
         while (1) {
+            if (GLOBAL_STATE->SYSTEM_MODULE.sleep_mode_active) {
+                ESP_LOGI(TAG, "Work mode is sleep, closing stratum connection");
+                stratum_destroy_connection(GLOBAL_STATE);
+                ESP_LOGI(TAG, "Sleep mode active, stratum task exit");
+                vTaskDelete(NULL);
+                return;
+            }
+
             char * line = STRATUM_V1_receive_jsonrpc_line(GLOBAL_STATE->transport);
             if (!line) {
                 ESP_LOGE(TAG, "Failed to receive JSON-RPC line, reconnecting...");
+                stratum_mark_pool_error(GLOBAL_STATE, "receive failed");
                 retry_attempts++;
-                stratum_close_connection(GLOBAL_STATE);
+                stratum_destroy_connection(GLOBAL_STATE);
                 break;
             }
+            stratum_mark_pool_rx(GLOBAL_STATE);
 
             double response_time_ms = STRATUM_V1_get_response_time_ms(stratum_api_v1_message.message_id);
             if (response_time_ms >= 0) {
@@ -568,6 +702,7 @@ void stratum_task(void * pvParameters)
             free(line);
 
             if (stratum_api_v1_message.method == MINING_NOTIFY) {
+                stratum_api_v1_message.mining_notification->is_other_coin = connection_is_other_coin;
                 GLOBAL_STATE->SYSTEM_MODULE.work_received++;
                 SYSTEM_notify_new_ntime(GLOBAL_STATE, stratum_api_v1_message.mining_notification->ntime);
                 if (stratum_api_v1_message.should_abandon_work &&
@@ -604,7 +739,8 @@ void stratum_task(void * pvParameters)
                 free(old_extranonce_str);
             } else if (stratum_api_v1_message.method == CLIENT_RECONNECT) {
                 ESP_LOGE(TAG, "Pool requested client reconnect...");
-                stratum_close_connection(GLOBAL_STATE);
+                GLOBAL_STATE->SYSTEM_MODULE.pool_connected = false;
+                stratum_destroy_connection(GLOBAL_STATE);
                 break;
             } else if (stratum_api_v1_message.method == STRATUM_RESULT) {
                 if (stratum_api_v1_message.response_success) {
@@ -613,6 +749,8 @@ void stratum_task(void * pvParameters)
                 } else {
                     ESP_LOGW(TAG, "message result rejected: %s", stratum_api_v1_message.error_str);
                     SYSTEM_notify_rejected_share(GLOBAL_STATE, stratum_api_v1_message.error_str);
+                    free(stratum_api_v1_message.error_str);
+                    stratum_api_v1_message.error_str = NULL;
                 }
             } else if (stratum_api_v1_message.method == STRATUM_RESULT_SETUP) {
                 // Reset retry attempts after successfully receiving data.
@@ -627,6 +765,8 @@ void stratum_task(void * pvParameters)
                     }
                 } else {
                     ESP_LOGE(TAG, "setup message rejected: %s", stratum_api_v1_message.error_str);
+                    free(stratum_api_v1_message.error_str);
+                    stratum_api_v1_message.error_str = NULL;
                 }
             }
         }

@@ -1,5 +1,4 @@
 # Configuration files
-sdkconfig
 sdkconfig.old
 dependencies.lock
 
@@ -22,7 +21,6 @@ build/config/*
 # Test folder
 test/build/*
 
-# HTML documentation
 html_doc/
 
 components/components/*
@@ -36,3 +34,19 @@ Thumbs.db
 debug.log
 .vscode
 .cache
+__pycache__/
+*.py[cod]
+/doc/protocol_yaml
+
+# Local root artifacts
+/plan.md
+/plan_log/
+/*.bin
+/firmware/**/*.bin
+/firmware/**/*.www
+/firmware/**/*.param
+/firmware/**/*.tar.gz
+ 
+.tmp_tools/
+log
+logs

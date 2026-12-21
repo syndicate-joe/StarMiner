@@ -19,6 +19,12 @@ void ASIC_result_task(void *pvParameters)
 
     while (1)
     {
+        if (GLOBAL_STATE->SYSTEM_MODULE.sleep_mode_active) {
+            ESP_LOGI(TAG, "Sleep mode active, asic result task exit");
+            vTaskDelete(NULL);
+            return;
+        }
+
         // Check if ASIC is initialized before trying to process work
         if (!GLOBAL_STATE->ASIC_initalized) {
             vTaskDelay(100 / portTICK_PERIOD_MS);
@@ -56,22 +62,32 @@ void ASIC_result_task(void *pvParameters)
         if (nonce_diff >= active_job->pool_diff)
         {
             char * user = GLOBAL_STATE->SYSTEM_MODULE.is_using_fallback ? GLOBAL_STATE->SYSTEM_MODULE.fallback_pool_user : GLOBAL_STATE->SYSTEM_MODULE.pool_user;
-            int ret = STRATUM_V1_submit_share(
-                GLOBAL_STATE->transport,
-                GLOBAL_STATE->send_uid++,
-                user,
-                active_job->jobid,
-                active_job->extranonce2,
-                active_job->ntime,
-                asic_result->nonce,
-                asic_result->rolled_version ^ active_job->version);
+            int ret = -1;
+            bool had_transport = false;
 
-            if (ret < 0) {
+            pthread_mutex_lock(&GLOBAL_STATE->transport_lock);
+            if (GLOBAL_STATE->transport != NULL) {
+                had_transport = true;
+                ret = STRATUM_V1_submit_share(
+                    GLOBAL_STATE->transport,
+                    GLOBAL_STATE->send_uid++,
+                    user,
+                    active_job->jobid,
+                    active_job->extranonce2,
+                    active_job->ntime,
+                    asic_result->nonce,
+                    asic_result->rolled_version ^ active_job->version);
+            }
+            pthread_mutex_unlock(&GLOBAL_STATE->transport_lock);
+
+            if (!had_transport) {
+                ESP_LOGW(TAG, "Unable to write share to socket. No active transport.");
+            } else if (ret < 0) {
                 ESP_LOGI(TAG, "Unable to write share to socket. Closing connection. Ret: %d (errno %d: %s)", ret, errno, strerror(errno));
                 stratum_close_connection(GLOBAL_STATE);
             }
         }
 
-        SYSTEM_notify_found_nonce(GLOBAL_STATE, nonce_diff, job_id);
+        SYSTEM_notify_found_nonce(GLOBAL_STATE, nonce_diff, job_id, asic_result->nonce, asic_result->rolled_version);
     }
 }

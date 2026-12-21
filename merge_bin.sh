@@ -1,17 +1,18 @@
 #!/bin/bash
 
 # Binary file paths and addresses
-BOOTLOADER_BIN="build/bootloader/bootloader.bin"
+BUILD_DIR="${BUILD_DIR:-build}"
+BOOTLOADER_BIN="${BUILD_DIR}/bootloader/bootloader.bin"
 BOOTLOADER_BIN_ADDR=0x0
-PARTITION_TABLE="build/partition_table/partition-table.bin"
+PARTITION_TABLE="${BUILD_DIR}/partition_table/partition-table.bin"
 PARTITION_TABLE_ADDR=0x8000
 CONFIG_BIN="config.bin"
 CONFIG_BIN_ADDR=0x9000
-MINER_BIN="build/esp-miner.bin"
+MINER_BIN="${BUILD_DIR}/esp-miner.bin"
 MINER_BIN_ADDR=0x10000
-WWW_BIN="build/www.bin"
+WWW_BIN="${BUILD_DIR}/www.bin"
 WWW_BIN_ADDR=0x410000
-OTA_BIN="build/ota_data_initial.bin"
+OTA_BIN="${BUILD_DIR}/ota_data_initial.bin"
 OTA_BIN_ADDR=0xf10000
 
 BINS_DEFAULT=($BOOTLOADER_BIN $PARTITION_TABLE $MINER_BIN $WWW_BIN $OTA_BIN)
@@ -34,6 +35,8 @@ function show_help() {
     echo "            ${BINS_UPDATE[@]}"
     echo "    If no options are specified, by default the following binaries are included:"
     echo "        ${BINS_DEFAULT[@]}"
+    echo "    Environment:"
+    echo "        BUILD_DIR: build output directory to read binaries from (default: build)"
     echo
 }
 

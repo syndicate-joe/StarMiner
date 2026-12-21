@@ -1,6 +1,10 @@
 #ifndef DISPLAY_H_
 #define DISPLAY_H_
 
+#include <stdint.h>
+
+#include "esp_err.h"
+
 #define DEFAULT_DISPLAY "SSD1306 (128x32)"
 #define LCD_SH1107_I2C_CMD                   0X00
 #define LCD_SH1107_PARAM_SET_DISP_OFFSET     0xD3
@@ -31,6 +35,7 @@ static const DisplayConfig display_configs[] = {
 
 esp_err_t display_init(void * pvParameters);
 esp_err_t display_on(bool display_on);
+esp_err_t display_deinit_for_upgrade(void);
 const DisplayConfig * get_display_config(const char * name);
 
 #endif /* DISPLAY_H_ */

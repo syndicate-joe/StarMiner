@@ -1,14 +1,22 @@
 #include "esp_log.h"
+#include "esp_err.h"
+#include "sdkconfig.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
 
-#define ADC_ATTEN   ADC_ATTEN_DB_12
-#define ADC_CHANNEL ADC_CHANNEL_1
+#define ADC_ATTEN                    ADC_ATTEN_DB_12
+#define VCORE_ADC_CHANNEL            ADC_CHANNEL_1
+#if CONFIG_BOARD_POWER_INPUT_ADC_DETECT_ENABLED
+#define BOARD_POWER_INPUT_CHANNEL    ADC_CHANNEL_5
+#endif
 
 static const char * TAG = "adc";
 
 static adc_cali_handle_t adc1_cali_chan1_handle;
+#if CONFIG_BOARD_POWER_INPUT_ADC_DETECT_ENABLED
+static adc_cali_handle_t adc1_cali_chan5_handle;
+#endif
 static adc_oneshot_unit_handle_t adc1_handle;
 
 
@@ -82,11 +90,16 @@ void ADC_init(void)
         .atten = ADC_ATTEN,
         .bitwidth = ADC_BITWIDTH_DEFAULT,
     };
-    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc1_handle, ADC_CHANNEL, &config));
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc1_handle, VCORE_ADC_CHANNEL, &config));
+#if CONFIG_BOARD_POWER_INPUT_ADC_DETECT_ENABLED
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc1_handle, BOARD_POWER_INPUT_CHANNEL, &config));
+#endif
 
     //-------------ADC1 Calibration Init---------------//
-    adc_calibration_init(ADC_UNIT_1, ADC_CHANNEL, ADC_ATTEN, &adc1_cali_chan1_handle);
-
+    adc_calibration_init(ADC_UNIT_1, VCORE_ADC_CHANNEL, ADC_ATTEN, &adc1_cali_chan1_handle);
+#if CONFIG_BOARD_POWER_INPUT_ADC_DETECT_ENABLED
+    adc_calibration_init(ADC_UNIT_1, BOARD_POWER_INPUT_CHANNEL, ADC_ATTEN, &adc1_cali_chan5_handle);
+#endif
 }
 
 // returns the ADC voltage in mV
@@ -95,7 +108,7 @@ uint16_t ADC_get_vcore(void)
     int adc_raw = 0;
     int voltage = 0;
 
-    if (adc_oneshot_read(adc1_handle, ADC_CHANNEL, &adc_raw) != ESP_OK) {
+    if (adc_oneshot_read(adc1_handle, VCORE_ADC_CHANNEL, &adc_raw) != ESP_OK) {
         ESP_LOGE(TAG, "ADC read failed");
         return 0;
     }
@@ -105,4 +118,38 @@ uint16_t ADC_get_vcore(void)
     }
 
     return voltage;
+}
+
+esp_err_t ADC_get_board_power_detect_mv(int *voltage_mv)
+{
+#if CONFIG_BOARD_POWER_INPUT_ADC_DETECT_ENABLED
+    int adc_raw = 0;
+    int voltage = 0;
+
+    if (!voltage_mv) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!adc1_cali_chan5_handle) {
+        ESP_LOGE(TAG, "Board power input ADC calibration handle is not ready");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t ret = adc_oneshot_read(adc1_handle, BOARD_POWER_INPUT_CHANNEL, &adc_raw);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Board power input ADC read failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ret = adc_cali_raw_to_voltage(adc1_cali_chan5_handle, adc_raw, &voltage);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Board power input ADC calibration failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    *voltage_mv = voltage;
+    return ESP_OK;
+#else
+    (void)voltage_mv;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
 }

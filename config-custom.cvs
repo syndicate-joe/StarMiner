@@ -22,6 +22,8 @@ autofanspeed,data,u16,1
 fanspeed,data,u16,100
 selftest,data,u16,1
 overheat_mode,data,u16,0
+# SNTP servers (comma-separated)
+ntp_server,data,string,"time1.aliyun.com,time.google.com,0.pool.ntp.org,1.pool.ntp.org"
 # Custom Firmware Board overrides
 # Custom board version
 boardversion,data,string,207

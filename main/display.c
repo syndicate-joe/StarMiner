@@ -25,12 +25,18 @@
 
 #define LCD_CMD_BITS           8
 #define LCD_PARAM_BITS         8
+#define DISPLAY_UPGRADE_LOCK_RETRY_COUNT 5
+#define DISPLAY_UPGRADE_LOCK_WAIT_MS     1000
 
 static const char * TAG = "display";
 static const char * LVGL_TAG = "lvgl";
 
 static esp_lcd_panel_handle_t panel_handle = NULL;
+static esp_lcd_panel_io_handle_t panel_io_handle = NULL;
+static lv_display_t *lvgl_display_handle = NULL;
 static bool display_state_on = false;
+static bool lvgl_port_active = false;
+static bool lvgl_display_port_added = false;
 
 static lv_theme_t theme;
 static lv_style_t scr_style;
@@ -38,6 +44,19 @@ static lv_style_t scr_style;
 extern const lv_font_t lv_font_portfolio_6x8;
 
 esp_err_t display_on(bool display_on);
+
+static bool display_lvgl_lock_for_upgrade(void)
+{
+    for (int attempt = 1; attempt <= DISPLAY_UPGRADE_LOCK_RETRY_COUNT; ++attempt) {
+        if (lvgl_port_lock(pdMS_TO_TICKS(DISPLAY_UPGRADE_LOCK_WAIT_MS))) {
+            return true;
+        }
+        ESP_LOGW(TAG, "Failed to lock LVGL for display remove, retry %d/%d",
+                 attempt, DISPLAY_UPGRADE_LOCK_RETRY_COUNT);
+    }
+
+    return false;
+}
 
 static void theme_apply(lv_theme_t *theme, lv_obj_t *obj) {
     if (lv_obj_get_parent(obj) == NULL) {
@@ -98,7 +117,9 @@ esp_err_t display_init(void * pvParameters)
     if (GLOBAL_STATE->DISPLAY_CONFIG.display == NONE) {
         ESP_LOGI(TAG, "Initialize LVGL");
         ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl_cfg), TAG, "LVGL init failed");
-        lv_display_create(1, 1);
+        lvgl_port_active = true;
+        lvgl_display_handle = lv_display_create(1, 1);
+        lvgl_display_port_added = false;
         return ESP_OK;
     }
 
@@ -127,8 +148,7 @@ esp_err_t display_init(void * pvParameters)
             return ESP_FAIL;
     }
     
-    esp_lcd_panel_io_handle_t io_handle = NULL;
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(i2c_master_bus_handle, &io_config, &io_handle), TAG, "Failed to initialise i2c panel bus");
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(i2c_master_bus_handle, &io_config, &panel_io_handle), TAG, "Failed to initialise i2c panel bus");
 
     ESP_LOGI(TAG, "Install panel driver");
     esp_lcd_panel_dev_config_t panel_config = {
@@ -143,10 +163,10 @@ esp_err_t display_init(void * pvParameters)
                 .height = GLOBAL_STATE->DISPLAY_CONFIG.v_res,
             };
             panel_config.vendor_config = &ssd1306_config;
-            ESP_RETURN_ON_ERROR(esp_lcd_new_panel_ssd1306(io_handle, &panel_config, &panel_handle), TAG, "No display found");
+            ESP_RETURN_ON_ERROR(esp_lcd_new_panel_ssd1306(panel_io_handle, &panel_config, &panel_handle), TAG, "No display found");
             break;
         case SH1107:
-            ESP_RETURN_ON_ERROR(esp_lcd_new_panel_sh1107(io_handle, &panel_config, &panel_handle), TAG, "No display found");
+            ESP_RETURN_ON_ERROR(esp_lcd_new_panel_sh1107(panel_io_handle, &panel_config, &panel_handle), TAG, "No display found");
             break;
         default:
             return ESP_FAIL;
@@ -165,7 +185,7 @@ esp_err_t display_init(void * pvParameters)
             uint8_t display_offset = nvs_config_get_u16(NVS_CONFIG_DISPLAY_OFFSET);
             if (display_offset != LCD_SH1107_PARAM_DEFAULT_DISP_OFFSET) {
                 ESP_LOGI(TAG, "SH1107 Display Offset: 0x%02x", display_offset);
-                esp_lcd_panel_io_tx_param(io_handle, LCD_SH1107_I2C_CMD, (uint8_t[]) { LCD_SH1107_PARAM_SET_DISP_OFFSET, display_offset }, 2);
+                esp_lcd_panel_io_tx_param(panel_io_handle, LCD_SH1107_I2C_CMD, (uint8_t[]) { LCD_SH1107_PARAM_SET_DISP_OFFSET, display_offset }, 2);
             }
         }
     }
@@ -173,11 +193,12 @@ esp_err_t display_init(void * pvParameters)
     ESP_LOGI(TAG, "Initialize LVGL");
 
     ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl_cfg), TAG, "LVGL init failed");
+    lvgl_port_active = true;
 
     lv_log_register_print_cb(my_log_cb);
 
     const lvgl_port_display_cfg_t disp_cfg = {
-        .io_handle = io_handle,
+        .io_handle = panel_io_handle,
         .panel_handle = panel_handle,
         .buffer_size = GLOBAL_STATE->DISPLAY_CONFIG.h_res * GLOBAL_STATE->DISPLAY_CONFIG.v_res,
         .double_buffer = true,
@@ -191,14 +212,15 @@ esp_err_t display_init(void * pvParameters)
         }
     };
 
-    lv_disp_t * disp = lvgl_port_add_disp(&disp_cfg);
-    if (!disp) { // Check if disp is NULL
+    lvgl_display_handle = lvgl_port_add_disp(&disp_cfg);
+    if (!lvgl_display_handle) { // Check if disp is NULL
         ESP_LOGE(TAG, "lvgl_port_add_disp failed!");
         // Potential cleanup
         // if (panel_handle) esp_lcd_panel_del(panel_handle);
         // if (io_handle) esp_lcd_panel_io_del(io_handle);
         return ESP_FAIL;
     }
+    lvgl_display_port_added = true;
 
     if (esp_lcd_panel_init_err == ESP_OK) {
         if (lvgl_port_lock(0)) {
@@ -208,13 +230,13 @@ esp_err_t display_init(void * pvParameters)
             ESP_LOGI(TAG, "Rotation: %d", rotation);
             switch(rotation) {
                 case 90:
-                    lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_90);
+                    lv_display_set_rotation(lvgl_display_handle, LV_DISPLAY_ROTATION_90);
                     break;
                 case 180:
-                    lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_180);
+                    lv_display_set_rotation(lvgl_display_handle, LV_DISPLAY_ROTATION_180);
                     break;
                 case 270:
-                    lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_270);
+                    lv_display_set_rotation(lvgl_display_handle, LV_DISPLAY_ROTATION_270);
                     break;
             }
 
@@ -224,7 +246,7 @@ esp_err_t display_init(void * pvParameters)
 
             lv_theme_set_apply_cb(&theme, theme_apply);
             
-            lv_display_set_theme(disp, &theme);
+            lv_display_set_theme(lvgl_display_handle, &theme);
             lvgl_port_unlock();
         }
 
@@ -238,6 +260,51 @@ esp_err_t display_init(void * pvParameters)
     }
 
     ESP_LOGI(TAG, "Display init success!");
+
+    return ESP_OK;
+}
+
+esp_err_t display_deinit_for_upgrade(void)
+{
+    ESP_LOGI(TAG, "Deinit display stack for upgrade");
+
+    if (lvgl_port_active && lvgl_display_handle && lvgl_display_port_added) {
+        if (display_lvgl_lock_for_upgrade()) {
+            lvgl_port_remove_disp(lvgl_display_handle);
+            lvgl_display_handle = NULL;
+            lvgl_display_port_added = false;
+            lvgl_port_unlock();
+        } else {
+            ESP_LOGW(TAG, "Failed to lock LVGL for display remove after retries");
+            return ESP_FAIL;
+        }
+    } else if (lvgl_display_handle) {
+        lv_display_delete(lvgl_display_handle);
+        lvgl_display_handle = NULL;
+        lvgl_display_port_added = false;
+    }
+
+    if (lvgl_port_active) {
+        esp_err_t ret = lvgl_port_deinit();
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "LVGL port deinit failed: %s", esp_err_to_name(ret));
+        }
+        lvgl_port_active = false;
+    }
+
+    if (panel_handle) {
+        if (display_state_on) {
+            (void)esp_lcd_panel_disp_on_off(panel_handle, false);
+            display_state_on = false;
+        }
+        (void)esp_lcd_panel_del(panel_handle);
+        panel_handle = NULL;
+    }
+
+    if (panel_io_handle) {
+        (void)esp_lcd_panel_io_del(panel_io_handle);
+        panel_io_handle = NULL;
+    }
 
     return ESP_OK;
 }

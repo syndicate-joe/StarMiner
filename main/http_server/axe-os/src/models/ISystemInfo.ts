@@ -13,6 +13,11 @@ interface IHashrateMonitor {
     asics: IHashrateMonitorAsic[];
 }
 
+export interface IRuntimeErrorCode {
+    reason: string;
+    [code: string]: string;
+}
+
 export interface ISystemInfo {
     display: string;
     rotation: number;
@@ -32,6 +37,9 @@ export interface ISystemInfo {
     hashRate_1h: number,
     expectedHashrate: number,
     errorPercentage: number,
+    errorPercentageAvg: number,
+    errorPercentage1m: number,
+    errorPercentage10m: number,
     bestDiff: number,
     bestSessionDiff: number,
     freeHeap: number,
@@ -48,6 +56,7 @@ export interface ISystemInfo {
     apEnabled: number,
     sharesAccepted: number,
     sharesRejected: number,
+    'error-code': IRuntimeErrorCode[],
     sharesRejectedReasons: ISharesRejectedStat[];
     uptimeSeconds: number,
     smallCoreCount: number,
@@ -59,6 +68,8 @@ export interface ISystemInfo {
     stratumExtranonceSubscribe: number,
     stratumTLS: number,
     stratumCert: string,
+    stratumCoinType?: 'BTC' | 'OTHER',
+    fallbackStratumCoinType?: 'BTC' | 'OTHER',
     fallbackStratumURL: string,
     fallbackStratumPort: number,
     fallbackStratumTLS: number,
@@ -76,6 +87,7 @@ export interface ISystemInfo {
     idfVersion: string,
     resetReason: string,
     boardVersion: string,
+    bindUser: boolean,
     autofanspeed: number,
     minFanSpeed: number,
     fanspeed: number,

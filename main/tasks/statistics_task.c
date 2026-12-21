@@ -121,6 +121,12 @@ void statistics_task(void * pvParameters)
     TickType_t taskWakeTime = xTaskGetTickCount();
 
     while (1) {
+        if (sys_module->sleep_mode_active) {
+            ESP_LOGI(TAG, "Sleep mode active, statistics task exit");
+            vTaskDelete(NULL);
+            return;
+        }
+
         const int32_t currentTime = esp_timer_get_time() / 1000;
         const uint16_t configStatsFrequency = nvs_config_get_u16(NVS_CONFIG_STATISTICS_FREQUENCY);
         const uint32_t statsFrequency = configStatsFrequency * 1000;
@@ -138,6 +144,9 @@ void statistics_task(void * pvParameters)
                 statsData.hashrate_10m = sys_module->hashrate_10m;
                 statsData.hashrate_1h = sys_module->hashrate_1h;
                 statsData.errorPercentage = sys_module->error_percentage;
+                statsData.errorPercentageAvg = sys_module->error_percentage_average;
+                statsData.errorPercentage1m = sys_module->error_percentage_1m;
+                statsData.errorPercentage10m = sys_module->error_percentage_10m;
                 statsData.chipTemperature = power_management->chip_temp_avg;
                 statsData.vrTemperature = power_management->vr_temp;
                 statsData.power = power_management->power;

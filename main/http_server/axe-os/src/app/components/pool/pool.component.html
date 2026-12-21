@@ -12,6 +12,13 @@
 
             <div class="card">
                 <div class="field grid p-fluid">
+                    <label [htmlFor]="pool + 'CoinType'" class="col-12 md:col-2 md:mb-0">Coin Type</label>
+                    <div class="col-12 md:col-10">
+                        <p-dropdown [inputId]="pool + 'CoinType'" [options]="coinTypes"
+                            [formControlName]="pool + 'CoinType'"></p-dropdown>
+                    </div>
+                </div>
+                <div class="field grid p-fluid">
                     <label [htmlFor]="pool + 'URL'" class="col-12 md:col-2 md:mb-0">Stratum Host</label>
                     <div class="col-12 md:col-10">
                         <input pInputText type="text" [id]="pool + 'URL'" [formControlName]="pool + 'URL'" (change)="onUrlChange(pool)" />

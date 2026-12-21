@@ -86,7 +86,7 @@ TEST_CASE("Validate another merkle root calculation", "[mining]")
 // Values calculated from esp-miner/components/stratum/test/verifiers/bm1397.py
 TEST_CASE("Validate bm job construction", "[mining]")
 {
-    mining_notify notify_message;
+    mining_notify notify_message = {0};
     notify_message.prev_block_hash = "bf44fd3513dc7b837d60e5c628b572b448d204a8000007490000000000000000";
     notify_message.version = 0x20000004;
     notify_message.target = 0x1705dd01;
@@ -172,7 +172,7 @@ TEST_CASE("Test extranonce 2 generation", "[mining extranonce2]")
 
 TEST_CASE("Test nonce diff checking", "[mining test_nonce][not-on-qemu]")
 {
-    mining_notify notify_message;
+    mining_notify notify_message = {0};
     notify_message.prev_block_hash = "d02b10fc0d4711eae1a805af50a8a83312a2215e00017f2b0000000000000000";
     notify_message.version = 0x20000004;
     notify_message.target = 0x1705ae3a;
@@ -189,7 +189,7 @@ TEST_CASE("Test nonce diff checking", "[mining test_nonce][not-on-qemu]")
 
 TEST_CASE("Test nonce diff checking 2", "[mining test_nonce][not-on-qemu]")
 {
-    mining_notify notify_message;
+    mining_notify notify_message = {0};
     notify_message.prev_block_hash = "0c859545a3498373a57452fac22eb7113df2a465000543520000000000000000";
     notify_message.version = 0x20000004;
     notify_message.target = 0x1705ae3a;

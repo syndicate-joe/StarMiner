@@ -1,0 +1,96 @@
+<div class="ap-onboarding">
+  <section class="card ap-step-card">
+    <div class="step-toolbar">
+      <button *ngIf="currentStep > 0" type="button" class="nav-link" (click)="previousStep()">
+        <i class="pi pi-arrow-left"></i>
+        Back
+      </button>
+
+      <div *ngIf="currentStep === 0" class="toolbar-spacer"></div>
+
+      <div class="step-indicator">
+        <span [class.active]="currentStep === 0"></span>
+        <span [class.active]="currentStep === 1"></span>
+      </div>
+
+      <div class="toolbar-spacer"></div>
+    </div>
+
+    <ng-container [ngSwitch]="currentStep">
+      <div *ngSwitchCase="0" class="step-page download-page">
+        <div>
+          <h2>Get the StarMiner App</h2>
+        </div>
+
+        <div class="download-grid">
+          <div class="download-item">
+            <img src="assets/starminer.google.app.png" alt="Google Play QR code">
+            <a class="download-link" href="https://play.google.com/store/apps/details?id=com.starminer.app" target="_blank" rel="noopener">
+              Google Play
+            </a>
+          </div>
+          <div class="download-item">
+            <img src="assets/starminer.apple.app.png" alt="App Store QR code">
+            <a class="download-link" href="https://apps.apple.com/us/app/starminer-tool/id6770443918" target="_blank" rel="noopener">
+              App Store
+            </a>
+          </div>
+        </div>
+
+        <p class="intro-copy">
+          Scan a QR code or open the store link. The app guides account registration,
+          BLE binding, and Wi-Fi setup for StarMiner 601.
+        </p>
+      </div>
+
+      <div *ngSwitchCase="1" class="step-page setup-page">
+        <h2>Set up your StarMiner 601</h2>
+        <ol class="step-list">
+          <li>
+            Download the StarMiner App from Google Play or the App Store.
+          </li>
+          <li>
+            Register or sign in with your StarMiner account.
+          </li>
+          <li>
+            Add your miner and keep your phone close to the device.
+          </li>
+          <li>
+            Bind the device and follow the app prompts to finish Wi-Fi setup.
+          </li>
+        </ol>
+
+        <div class="app-info-list">
+          <div class="app-info-item">
+            <i class="pi pi-wifi"></i>
+            <span>Quickly complete device Wi-Fi setup and binding over BLE.</span>
+          </div>
+          <div class="app-info-item">
+            <i class="pi pi-mobile"></i>
+            <span>Monitor and manage your miner after binding.</span>
+          </div>
+          <div class="app-info-item">
+            <i class="pi pi-key"></i>
+            <span>Keep a local security key for remote control protection.</span>
+          </div>
+          <div class="app-info-item">
+            <i class="pi pi-shield"></i>
+            <span>Receive official updates and compatibility notices.</span>
+          </div>
+        </div>
+      </div>
+    </ng-container>
+
+    <div class="step-footer">
+      <button
+        type="button"
+        class="next-button"
+        [disabled]="currentStep === 1 && !enterHomeReady"
+        (click)="nextStep()"
+      >
+        {{ enterHomeButtonLabel }}
+        <i class="pi pi-arrow-right"></i>
+      </button>
+    </div>
+  </section>
+</div>

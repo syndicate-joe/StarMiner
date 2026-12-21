@@ -1,8 +1,11 @@
 import { NgModule } from '@angular/core';
 import { RouterModule, Routes } from '@angular/router';
 
+import { EntryComponent } from './components/entry/entry.component';
 import { HomeComponent } from './components/home/home.component';
+import { ApOnboardingComponent } from './components/ap-onboarding/ap-onboarding.component';
 import { LogsComponent } from './components/logs/logs.component';
+import { OnboardingHomeComponent } from './components/onboarding-home/onboarding-home.component';
 import { SystemComponent } from './components/system/system.component';
 import { UpdateComponent } from './components/update/update.component';
 import { SettingsComponent } from './components/settings/settings.component';
@@ -22,6 +25,11 @@ const routes: Routes = [
       children: [
         {
           path: '',
+          component: ApOnboardingComponent,
+          title: `${TITLE_PREFIX} Setup`,
+        },
+        {
+          path: 'network',
           component: NetworkComponent,
           title: `${TITLE_PREFIX} Network`,
         }
@@ -34,8 +42,18 @@ const routes: Routes = [
     children: [
       {
         path: '',
-        component: HomeComponent,
+        component: EntryComponent,
         title: TITLE_PREFIX,
+      },
+      {
+        path: 'home',
+        component: OnboardingHomeComponent,
+        title: `${TITLE_PREFIX} Home`,
+      },
+      {
+        path: 'dashboard',
+        component: HomeComponent,
+        title: `${TITLE_PREFIX} Dashboard`,
       },
       {
         path: 'logs',

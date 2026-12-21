@@ -10,6 +10,15 @@ esp-miner is open source ESP32 firmware for the [Bitaxe](https://github.com/bita
 
 If you are looking for premade images to load on your Bitaxe, check out the [latest release](https://github.com/bitaxeorg/ESP-Miner/releases/latest) page. Maybe you want [instructions](https://github.com/bitaxeorg/ESP-Miner/blob/master/flashing.md) for loading factory images.
 
+## Release Notes
+
+### V1.0.0-alpha.13
+
+1. Added `.tar.gz` LT bundle upgrade for `www + bin`.
+2. Improved weak-network MQTT/HTTP recovery.
+3. Fixed device update scheduling.
+4. Added upgrade target checks and removed sensitive logs.
+
 # Bitaxetool
 We also have a command line python tool for flashing Bitaxe and updating the config called Bitaxetool 
 

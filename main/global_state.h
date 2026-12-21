@@ -19,19 +19,34 @@
 
 #define HISTORY_LENGTH 100
 #define DIFF_STRING_SIZE 10
+#define FINAL_TEST_POOL_URL_SIZE 128
 
 typedef struct {
     char message[64];
     uint32_t count;
 } RejectedReasonStat;
 
+typedef enum
+{
+    LED_STATUS_NORMAL = 0,
+    LED_STATUS_FLASH,
+    LED_STATUS_WARNING,
+    LED_STATUS_ERROR,
+} LedStatus;
+
 typedef struct
 {
     float current_hashrate;
+    float hashrate_average;
     float hashrate_1m;
     float hashrate_10m;
     float hashrate_1h;
+    float hashrate_8c;
+    float hashrate_8c_average;
     float error_percentage;
+    float error_percentage_average;
+    float error_percentage_1m;
+    float error_percentage_10m;
     int64_t start_time;
     uint64_t shares_accepted;
     uint64_t shares_rejected;
@@ -51,7 +66,12 @@ typedef struct
     char ap_ssid[12];
     bool ap_enabled;
     bool is_connected;
+    int8_t wifi_rssi_dbm;
+    bool control_enable;
+    bool sleep_mode_active;
     int identify_mode_time_ms;
+    int sleep_fan_fullspeed_time_ms;
+    LedStatus led_status;
     char * pool_url;
     char * fallback_pool_url;
     uint16_t pool_port;
@@ -72,26 +92,121 @@ typedef struct
     uint16_t fallback_pool_tls;
     char * pool_cert;
     char * fallback_pool_cert;
+    bool pool_is_other_coin;
+    bool fallback_pool_is_other_coin;
     bool is_using_fallback;
     char pool_connection_info[64];
+    bool pool_connected;
+    uint64_t last_pool_rx_ms;
+    uint64_t last_pool_error_ms;
+    uint32_t pool_error_count;
     bool overheat_mode;
     uint16_t power_fault;
     uint32_t lastClockSync;
+    bool boot_time_valid;
     bool is_screen_active;
     bool is_firmware_update;
+    bool upgrade_report_to_server;
     char firmware_update_filename[20];
     char firmware_update_status[20];
+    char upgrade_status[16];
+    int32_t upgrade_errcode;
+    int32_t upgrade_progress;
+    uint64_t upgrade_current_bytes;
+    uint64_t upgrade_total_bytes;
+    char upgrade_hw_version[32];
+    char upgrade_sdk_version[32];
+    char upgrade_app_version[32];
+    char upgrade_model[32];
     char * asic_status;
 } SystemModule;
 
+typedef struct {
+    int status;
+    int status_vout;
+    int status_iout;
+    int status_input;
+    int status_temperature;
+    int status_cml;
+    int status_other;
+    int status_mfr_specific;
+} FinalTestPowerStatus;
+
 typedef struct
 {
+    bool valid;
+    uint32_t aging_elapsed_seconds;
+    float current_hashrate;
+    float hashrate_average;
+    float frequency_mhz;
+    int16_t core_voltage_mv;
+    float power_w;
+    float error_percentage;
+    float error_percentage_average;
+    bool overheat_mode;
+    int8_t wifi_rssi_dbm;
+    uint32_t dns_ok_count;
+    uint32_t dns_fail_count;
+    bool pool_connected;
+    uint32_t pool_error_count;
+    uint64_t jobs;
+    bool using_fallback;
+    char pool_url[FINAL_TEST_POOL_URL_SIZE];
+    uint16_t pool_port;
+    uint32_t pool_switch_count;
+    float chip_temp_c;
+    float vr_temp_c;
+    float fan_percent;
+    uint16_t fan_rpm;
+    FinalTestPowerStatus power_status;
+} FinalTestRuntimeSnapshot;
+
+typedef struct
+{
+    bool is_pt;
     bool is_active;
+    bool is_success;
+    bool is_confirm;
     bool is_finished;
+    bool is_breaked;
+    bool is_all_finished;
+    bool is_auto_clear;
+    uint16_t time_min;
+    float freq;
+    uint16_t voltage;
+    uint16_t overheat_error_count;
+    uint16_t temp_error_count;
+    uint16_t error_percentage_error_count;
+    uint16_t power_error_count;
+    uint16_t error_code;
+    uint16_t pending_error_code;
+    uint16_t temp_target_err_count;
+    float power_min;
+    float power_max;
+    float ghs_min;
+    float ghs_max;
+    float error_percentage_min;
+    float error_percentage_max;
+    uint16_t error_percentage_delay_s;
+    uint16_t error_percentage_target_err_count;
+    float error_percentage_hashrate_min;
+    uint16_t power_target_err_count;
+    uint16_t pool_detect_timeout_s;
+    uint16_t target_temp_c;
+    uint32_t aging_elapsed_seconds;
+    float last_power;
+    float last_ghs;
+    bool stop_prepared;
+    FinalTestRuntimeSnapshot runtime_snapshot;
+} SelfTestModule;
+
+typedef struct
+{
+    char *error_msg;
     char *message;
     char *result;
     char *finished;
-} SelfTestModule;
+} SelfTestUiModule;
 
 typedef struct
 {
@@ -104,6 +219,7 @@ typedef struct
     AsicTaskModule ASIC_TASK_MODULE;
     PowerManagementModule POWER_MANAGEMENT_MODULE;
     SelfTestModule SELF_TEST_MODULE;
+    SelfTestUiModule SELF_TEST_UI_MODULE;
     HashrateMonitorModule HASHRATE_MONITOR_MODULE;
 
     char * extranonce_str;
@@ -119,6 +235,7 @@ typedef struct
     bool new_stratum_version_rolling_msg;
 
     esp_transport_handle_t transport;
+    pthread_mutex_t transport_lock;
     
     // A message ID that must be unique per request that expects a response.
     // For requests not expecting a response (called notifications), this is null.

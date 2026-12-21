@@ -7,8 +7,14 @@ import { chartLabelValue } from 'src/models/enum/eChartLabel';
 import { ISystemInfo } from 'src/models/ISystemInfo';
 import { ISystemStatistics } from 'src/models/ISystemStatistics';
 import { ISystemASIC } from 'src/models/ISystemASIC';
+import { INetworkDiagnostics } from 'src/models/INetworkDiagnostics';
 
 import { environment } from '../../environments/environment';
+
+export interface ISystemBindingStatus {
+  apEnabled: number;
+  bindUser: boolean;
+}
 
 @Injectable({
   providedIn: 'root'
@@ -41,6 +47,9 @@ export class SystemService {
         hashRate_1h: 478,
         expectedHashrate: 420,
         errorPercentage: 0.2,
+        errorPercentageAvg: 0.2,
+        errorPercentage1m: 0.2,
+        errorPercentage10m: 0.2,
         bestDiff: 238214491,
         bestSessionDiff: 21212121,
         freeHeap: 200504,
@@ -59,6 +68,7 @@ export class SystemService {
         apEnabled: 0,
         sharesAccepted: 1,
         sharesRejected: 10,
+        'error-code': [],
         sharesRejectedReasons: [
           { message: "Above target", count: 8 },
           { message: "Duplicate share", count: 2 }
@@ -90,6 +100,7 @@ export class SystemService {
         idfVersion: "v5.5.1",
         resetReason: "Power-on reset",
         boardVersion: "602",
+        bindUser: false,
         display: "SSD1306 (128x32)",
         rotation: 0,
         invertscreen: 0,
@@ -121,6 +132,14 @@ export class SystemService {
         blockFound: 0,
       }
     ).pipe(delay(1000));
+  }
+
+  public getBindingStatus(uri: string = ''): Observable<ISystemBindingStatus> {
+    if (environment.production) {
+      return this.httpClient.get<ISystemBindingStatus>(`${uri}/api/system/binding`).pipe(timeout(2000));
+    }
+
+    return of({ apEnabled: 0, bindUser: false }).pipe(delay(300));
   }
 
   public getStatistics(y1: string, y2: string, uri: string = ''): Observable<ISystemStatistics> {
@@ -193,6 +212,49 @@ export class SystemService {
       labels: columnList,
       statistics: statisticsList
     });
+  }
+
+  public getNetworkDiagnostics(uri: string = ''): Observable<INetworkDiagnostics> {
+    if (environment.production) {
+      return this.httpClient.get<INetworkDiagnostics>(`${uri}/api/system/network-diagnostics`).pipe(timeout(5000));
+    }
+
+    return of({
+      server: {
+        status: 1,
+        loginValid: true,
+        requestInflight: false,
+        lastOperation: 'update',
+        lastLoginMs: 26000,
+        lastUpdateMs: 42570,
+        nextUpdateMs: 642570,
+        lastHttpCode: 200,
+        lastErr: 0,
+        lastElapsedMs: 15737,
+        consecutiveFailures: 0,
+      },
+      service: {
+        status: 1,
+        health: 2,
+        clientId: 'AABBCCDDEEFF',
+        keepaliveS: 60,
+        reconnectMs: 5000,
+        pubTopicNum: 2,
+        subTopicNum: 1,
+        lastRxMs: 51056,
+        lastDisconnectErrno: 0,
+        lastErrorType: 0,
+        duplicateCmdCount: 0,
+      },
+      dns: {
+        lastTarget: '114.114.114.114',
+        lastProbeMs: 38003,
+        lastOkMs: 38003,
+        firstFailMs: 0,
+        okCount: 2,
+        failCount: 0,
+      },
+    }).pipe(delay(1000));
   }
 
   public restart(uri: string = '') {

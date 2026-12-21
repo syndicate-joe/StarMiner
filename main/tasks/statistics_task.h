@@ -11,6 +11,9 @@ struct StatisticsData
     float hashrate_10m;
     float hashrate_1h;
     float errorPercentage;
+    float errorPercentageAvg;
+    float errorPercentage1m;
+    float errorPercentage10m;
     float chipTemperature;
     float vrTemperature;
     float power;

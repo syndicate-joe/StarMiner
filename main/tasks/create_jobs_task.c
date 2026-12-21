@@ -24,6 +24,13 @@ void create_jobs_task(void *pvParameters)
     uint32_t difficulty = GLOBAL_STATE->pool_difficulty;
     while (1)
     {
+        if (GLOBAL_STATE->SYSTEM_MODULE.sleep_mode_active) {
+            ESP_LOGI(TAG, "Sleep mode active, create jobs task exit");
+            ASIC_jobs_queue_clear(&GLOBAL_STATE->ASIC_jobs_queue);
+            vTaskDelete(NULL);
+            return;
+        }
+
         mining_notify *mining_notification = (mining_notify *)queue_dequeue(&GLOBAL_STATE->stratum_queue);
         if (mining_notification == NULL) {
             ESP_LOGE(TAG, "Failed to dequeue mining notification");

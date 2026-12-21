@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_http_server.h"
+#include "esp_heap_caps.h"
 #include "websocket.h"
 #include "http_server.h"
 
@@ -24,12 +25,13 @@ int log_to_queue(const char *format, va_list args)
     va_list args_copy;
     va_copy(args_copy, args);
 
-    // Calculate the required buffer size +1 for \n
-    int needed_size = vsnprintf(NULL, 0, format, args_copy) + 1;
+    // Allocate enough room for the formatted string, optional newline, and NUL.
+    int needed_size = vsnprintf(NULL, 0, format, args_copy) + 2;
     va_end(args_copy);
 
     // Allocate the buffer dynamically
-    char *log_buffer = (char *)calloc(needed_size, sizeof(char));
+    char *log_buffer = (char *)heap_caps_malloc(needed_size * sizeof(char), MALLOC_CAP_SPIRAM);
+    if (log_buffer) memset(log_buffer, 0, needed_size * sizeof(char));
     if (log_buffer == NULL) {
         ESP_LOGE(TAG, "Failed to allocate memory for log buffer");
         return 0;
@@ -43,8 +45,10 @@ int log_to_queue(const char *format, va_list args)
     // Ensure the log message ends with a newline
     size_t len = strlen(log_buffer);
     if (len > 0 && log_buffer[len - 1] != '\n') {
-        log_buffer[len] = '\n';
-        log_buffer[len + 1] = '\0';
+        if ((int)(len + 1) < needed_size) {
+            log_buffer[len] = '\n';
+            log_buffer[len + 1] = '\0';
+        }
     }
 
     // Print to standard output
@@ -166,7 +170,8 @@ esp_err_t websocket_handler(httpd_req_t *req)
         return ret;
     }
 
-    uint8_t *buf = (uint8_t *)calloc(ws_pkt.len, sizeof(uint8_t));
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(ws_pkt.len * sizeof(uint8_t), MALLOC_CAP_SPIRAM);
+    if (buf) memset(buf, 0, ws_pkt.len * sizeof(uint8_t));
     if (buf == NULL) {
         ESP_LOGE(TAG, "Failed to allocate memory for WebSocket frame buffer");
         remove_client(httpd_req_to_sockfd(req));
@@ -216,6 +221,10 @@ void websocket_task(void *pvParameters)
 
     while (true) {
         if (active_clients == 0) {
+            char *stale_message = NULL;
+            while (xQueueReceive(log_queue, &stale_message, 0) == pdPASS) {
+                free(stale_message);
+            }
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }

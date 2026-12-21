@@ -26,6 +26,10 @@ The hardware design files are in a separate repository, [ustarminer/StarMiner-ha
 
 The design files published in June 2026 under [`sch/`](./sch/) are kept unchanged. They belong to the 601a V1.1 board; see [`sch/README_HARDWARE.md`](./sch/README_HARDWARE.md).
 
+## Firmware source, local edition
+
+The source code of the 601a firmware in its local edition is on the branch [`601a-local`](https://github.com/ustarminer/StarMiner/tree/601a-local), with the tags `V1.0.1-rc.17-local.2`, `V1.0.1-rc.17-local.1` and `V1.0.1-rc.10-local.1`. The local edition runs without the StarMiner cloud service. The readme of that branch describes the Bluetooth setup service, the local TCP service on port 10800, hardware revision detection, the handling of 5 V and 12 V boards, voltage tuning and the build steps.
+
 ## Device photos
 
 <p align="center">

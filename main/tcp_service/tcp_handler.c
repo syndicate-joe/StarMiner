@@ -18,6 +18,7 @@
 #include "cJSON.h"
 #include "errcode.h"
 #include "tcp_handler.h"
+#include "request_guard.h"
 #include "nvs_config.h"
 #include "system.h"
 #include "upgrade/upgrade_manager.h"
@@ -293,7 +294,7 @@ static void add_network_json(cJSON *obj)
     cJSON_AddItemToObject(net, "ap_psk", cJSON_CreateString("qixintech"));
     cJSON_AddItemToObject(net, "ap_keymgmt", cJSON_CreateString("WPA-PSK"));
     cJSON_AddItemToObject(net, "station_ssid", cJSON_CreateString(ssid ? ssid : ""));
-    cJSON_AddItemToObject(net, "station_psk", cJSON_CreateString(psk ? psk : ""));
+    cJSON_AddItemToObject(net, "station_psk", cJSON_CreateString(request_guard_masked(psk)));
     cJSON_AddItemToObject(net, "station_keymgmt", cJSON_CreateString("WPA-PSK"));
     if (ssid) free(ssid);
     if (psk) free(psk);
@@ -326,7 +327,9 @@ static void parse_wifi_cfg_string_and_save(const char *cfg)
             char pass[128] = {0};
             if (n >= sizeof(pass)) n = sizeof(pass) - 1;
             memcpy(pass, p, n);
-            nvs_config_set_string(NVS_CONFIG_WIFI_PASS, pass);
+            if (!request_guard_is_mask(pass)) {
+                nvs_config_set_string(NVS_CONFIG_WIFI_PASS, pass);
+            }
         }
     }
 }
@@ -375,7 +378,7 @@ static tcpHandlerResult_t doCmdFunc(const uint8_t type, const uint32_t tick, con
             if (cJSON_IsString(ssid) && ssid->valuestring) {
                 nvs_config_set_string(NVS_CONFIG_WIFI_SSID, ssid->valuestring);
             }
-            if (cJSON_IsString(psk) && psk->valuestring) {
+            if (cJSON_IsString(psk) && psk->valuestring && !request_guard_is_mask(psk->valuestring)) {
                 nvs_config_set_string(NVS_CONFIG_WIFI_PASS, psk->valuestring);
             }
             cJSON_Delete(in);
@@ -458,6 +461,18 @@ tcpHandlerResult_t tcpHandlerDoFunc(tcp_handler_request_t *req)
     tcpHandlerResult_t R = (tcpHandlerResult_t){0};
     ESP_LOGI(TAG_TCPH, "dispatch path=%s type=%u", req->path, (unsigned)req->type);
     tcpHandlerType_t *h = find_handler(req->path);
+    if (h && req->type == TH_TYPE_HTTP_GET && h->Type != TH_TYPE_HTTP_GET) {
+        /* a GET request reaches the commands that the table lists for GET */
+        static const char not_allowed[] =
+            "HTTP/1.1 405 Method Not Allowed\r\n"
+            "Allow: POST, OPTIONS\r\n"
+            "Connection: close\r\n"
+            "Content-Length: 0\r\n\r\n";
+        ESP_LOGW(TAG_TCPH, "GET is not accepted for path=%s", req->path);
+        R.Result = strdup(not_allowed);
+        R.Size = R.Result ? sizeof(not_allowed) - 1 : 0;
+        return R;
+    }
     if (h && h->CmdFunc) {
         h->Status = 1;
         R = h->CmdFunc(req->type, req->tick, req->path, req->body);

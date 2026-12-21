@@ -21,12 +21,15 @@
 #include "esp_heap_caps.h"
 #include "tcp_service.h"
 #include "tcp_handler.h"
+#include "request_guard.h"
 
 #define TCP_PORT                 10800
 #define LISTEN_STACK             (8 * 1024)
 #define LISTEN_BACKLOG           6
 #define RECV_BUF_SIZE            8192
 #define RECV_FOLLOWUP_TIMEOUT_MS 2000
+#define RECV_FIRST_TIMEOUT_MS    5000
+#define RECV_TOTAL_TIMEOUT_MS    10000
 
 static TaskHandle_t s_listen_task = NULL;
 static int s_listen_fd = -1;
@@ -53,8 +56,20 @@ static int receive_request(int sock, char *buf, size_t capacity,
 {
     size_t received = 0;
     bool followup_timeout_set = false;
+    const uint32_t started_ms = now_ms();
+    struct timeval first_timeout = {
+        .tv_sec = RECV_FIRST_TIMEOUT_MS / 1000,
+        .tv_usec = (RECV_FIRST_TIMEOUT_MS % 1000) * 1000,
+    };
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &first_timeout, sizeof(first_timeout)) != 0) {
+        LOG_TCP_WARN("failed to set request timeout: %d", errno);
+    }
 
     while (received < capacity - 1) {
+        if ((uint32_t)(now_ms() - started_ms) > RECV_TOTAL_TIMEOUT_MS) {
+            LOG_TCP_WARN("request not complete within %u ms", (unsigned)RECV_TOTAL_TIMEOUT_MS);
+            return -1;
+        }
         int chunk = recv(sock, buf + received, capacity - 1 - received, 0);
         if (chunk <= 0) {
             if (chunk < 0) {
@@ -172,6 +187,12 @@ static void listen_task(void *arg)
         char ipbuf[16];
         inet_ntop(AF_INET, &caddr.sin_addr, ipbuf, sizeof(ipbuf));
         LOG_TCP_INFO("accepted %s:%u (watermark=%u)", ipbuf, ntohs(caddr.sin_port), (unsigned)uxTaskGetStackHighWaterMark(NULL));
+        if (!request_guard_ipv4_is_private(ntohl(caddr.sin_addr.s_addr))) {
+            LOG_TCP_WARN("peer %s is outside the private address ranges, closed", ipbuf);
+            shutdown(cs, SHUT_RDWR);
+            closesocket(cs);
+            continue;
+        }
 
         char *buf = s_conn_buf;
         if (!buf) {
@@ -192,7 +213,12 @@ static void listen_task(void *arg)
         int rcvd = receive_request(cs, buf, RECV_BUF_SIZE, req, &is_http_request);
         if (rcvd > 0) {
             tcpHandlerResult_t R = (tcpHandlerResult_t){0};
-            if (is_http_request) {
+            if (is_http_request && !(request_guard_origin_allowed(buf, (size_t)rcvd) &&
+                                     request_guard_host_allowed(buf, (size_t)rcvd))) {
+                static const char denied[] = "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                LOG_TCP_WARN("request origin or host is not on the local network, rejected");
+                (void)send(cs, denied, sizeof(denied) - 1, 0);
+            } else if (is_http_request) {
                 LOG_TCP_INFO("HTTP request len=%d (watermark=%u)", rcvd, (unsigned)uxTaskGetStackHighWaterMark(NULL));
                 R = tcpHandlerDoParsedHttpRequest(req);
             } else if (parse_local_json(buf, rcvd, req) == 0) {

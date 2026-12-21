@@ -3,7 +3,7 @@
 This is a modified version of ESP-Miner (https://github.com/bitaxeorg/ESP-Miner),
 licensed under the GNU General Public License v3.0 (see LICENSE).
 
-- Version: `V1.0.1-rc.17-local.1`, the local edition of StarMiner firmware `V1.0.1-rc.17`
+- Version: `V1.0.1-rc.17-local.2`, the local edition of StarMiner firmware `V1.0.1-rc.17` with corrections
 - Based on upstream ESP-Miner commit `cebfd1ae` (2025-12-24, v2.13.0b1 + 10 commits)
 - Modified by the StarMiner firmware team between 2026-01-07 and 2026-11-27
 - Source commit of `V1.0.1-rc.17` in the development repository: `3611084d`
@@ -26,11 +26,34 @@ Compared with the source of `V1.0.1-rc.17`:
   service returns. The two request builders used for registration are removed from it, and
   `http_client_internal.h` keeps the log macros and the prototypes this file needs.
 - `main/CMakeLists.txt` lists the two placeholder files in place of the removed sources.
-- Every other source file that is built into the firmware is unchanged.
+- The next section lists the corrections of this version. Every other source file that is
+  built into the firmware is unchanged.
+
+## Corrections in `V1.0.1-rc.17-local.2`
+
+`V1.0.1-rc.17-local.2` is `V1.0.1-rc.17-local.1` with the changes below. `git diff V1.0.1-rc.17-local.1 V1.0.1-rc.17-local.2` shows them line by line.
+
+- `main/request_guard.h` is new. It holds the checks that the local TCP service and the Bluetooth
+  setup service share.
+- `main/tcp_service/tcp_service.c`: the service on port 10800 accepts connections from private
+  address ranges. An HTTP request that carries an `Origin` header is accepted when the origin is a
+  private address, which follows the rule of the AxeOS web interface. An HTTP request that carries
+  a `Host` header is accepted when the header names an IPv4 address or a local name. A request
+  must arrive within a time limit.
+- `main/tcp_service/tcp_handler.c` and `main/tcp_service/handler/handler.c`: a reply carries `*****`
+  in place of a stored Wi-Fi or pool password. A client that sends `*****` back keeps the stored
+  value. A GET request reaches the commands that are registered for GET. A schedule is stored when
+  each of its times is a clock time.
+- `main/ble/gatt_service.c`: the length of a command frame is checked before the frame is read, and
+  a long write follows the same pairing rule as a short write. The station setting carries `*****`
+  in place of the stored Wi-Fi password. One text field is written with an explicit format, and the
+  numeric value of a command is read from its first four bytes.
+- `main/upgrade/upgrade_transport.c`: a firmware download over HTTPS verifies the host name of the
+  server.
 
 ## Files changed relative to upstream `cebfd1ae`
 
-102 added, 114 modified, 11 deleted.
+103 added, 114 modified, 11 deleted.
 
 ```
 D	.github/workflows/build.yml
@@ -201,6 +224,7 @@ A	main/power/voltage_tuning_search.h
 A	main/power/voltage_tuning_status.h
 A	main/power_profile.c
 A	main/power_profile.h
+A	main/request_guard.h
 A	main/runtime_error.c
 A	main/runtime_error.h
 A	main/runtime_error_display.h

@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 #include "errcode.h"
 #include "tcp_handler.h"
+#include "request_guard.h"
 #include "nvs_config.h"
 #include "voltage_tuning_config.h"
 #include "http_client/http_client.h"
@@ -47,6 +48,12 @@ static void add_external_restart_result(cJSON *obj, bool blocked)
     const int code = blocked ? ERR_BUSY : ERR_OK;
     cJSON_AddItemToObject(obj, "code", cJSON_CreateNumber(code));
     cJSON_AddItemToObject(obj, "msg", cJSON_CreateString(err_str(code)));
+}
+
+static bool config_key_is_password(NvsConfigKey key)
+{
+    return key == NVS_CONFIG_WIFI_PASS || key == NVS_CONFIG_STRATUM_PASS ||
+           key == NVS_CONFIG_FALLBACK_STRATUM_PASS;
 }
 
 static bool config_find_setting(const char *name, NvsConfigKey *key_out, Settings **setting_out)
@@ -156,7 +163,9 @@ static void config_set_value(NvsConfigKey key, const Settings *setting, const cJ
 {
     switch (setting->type) {
         case TYPE_STR:
-            nvs_config_set_string(key, item->valuestring);
+            if (!(config_key_is_password(key) && request_guard_is_mask(item->valuestring))) {
+                nvs_config_set_string(key, item->valuestring);
+            }
             break;
         case TYPE_U16:
             nvs_config_set_u16(key, (uint16_t)item->valuedouble);
@@ -181,7 +190,7 @@ static bool config_add_current_value(cJSON *param, NvsConfigKey key, const Setti
     switch (setting->type) {
         case TYPE_STR: {
             char *value = nvs_config_get_string(key);
-            cJSON *node = cJSON_CreateString(value ? value : "");
+            cJSON *node = cJSON_CreateString(config_key_is_password(key) ? request_guard_masked(value) : (value ? value : ""));
             free(value);
             return node && cJSON_AddItemToObject(param, setting->rest_name, node);
         }
@@ -412,6 +421,23 @@ static void scheduled_slot_to_json(int slot, cJSON *obj)
     cJSON_AddNumberToObject(obj, "off_hour", nvs_config_get_u16(s_sched_off_hour_keys[slot]));
     cJSON_AddNumberToObject(obj, "off_min",  nvs_config_get_u16(s_sched_off_min_keys[slot]));
     cJSON_AddNumberToObject(obj, "off_sec",  nvs_config_get_u16(s_sched_off_sec_keys[slot]));
+}
+
+/* True when the entry holds the six numbers of a schedule and each time is a clock time. */
+static bool scheduled_slot_json_valid(cJSON *item)
+{
+    cJSON *on_hour = cJSON_GetObjectItem(item, "on_hour");
+    cJSON *on_min = cJSON_GetObjectItem(item, "on_min");
+    cJSON *on_sec = cJSON_GetObjectItem(item, "on_sec");
+    cJSON *off_hour = cJSON_GetObjectItem(item, "off_hour");
+    cJSON *off_min = cJSON_GetObjectItem(item, "off_min");
+    cJSON *off_sec = cJSON_GetObjectItem(item, "off_sec");
+    if (!cJSON_IsNumber(on_hour) || !cJSON_IsNumber(on_min) || !cJSON_IsNumber(on_sec) ||
+        !cJSON_IsNumber(off_hour) || !cJSON_IsNumber(off_min) || !cJSON_IsNumber(off_sec)) {
+        return false;
+    }
+    return request_guard_is_clock_time(on_hour->valueint, on_min->valueint, on_sec->valueint) &&
+           request_guard_is_clock_time(off_hour->valueint, off_min->valueint, off_sec->valueint);
 }
 
 static bool scheduled_slot_from_json(int slot, cJSON *item)
@@ -688,7 +714,7 @@ tcpHandlerResult_t doInfoFunc(const uint8_t type, const uint32_t tick_id, const 
             cJSON_AddStringToObject(p0, "url",    p0url ? p0url : "");
             cJSON_AddNumberToObject(p0, "port",   nvs_config_get_u16(NVS_CONFIG_STRATUM_PORT));
             cJSON_AddStringToObject(p0, "user",   p0usr ? p0usr : "");
-            cJSON_AddStringToObject(p0, "passwd", p0pwd ? p0pwd : "");
+            cJSON_AddStringToObject(p0, "passwd", request_guard_masked(p0pwd));
             cJSON_AddNumberToObject(p0, "tls",    nvs_config_get_u16(NVS_CONFIG_STRATUM_TLS));
             cJSON_AddStringToObject(p0, "coin_type", nvs_config_get_pool_coin_type(false));
             cJSON_AddItemToArray(pools, p0);
@@ -704,7 +730,7 @@ tcpHandlerResult_t doInfoFunc(const uint8_t type, const uint32_t tick_id, const 
             cJSON_AddStringToObject(p1, "url",    p1url ? p1url : "");
             cJSON_AddNumberToObject(p1, "port",   nvs_config_get_u16(NVS_CONFIG_FALLBACK_STRATUM_PORT));
             cJSON_AddStringToObject(p1, "user",   p1usr ? p1usr : "");
-            cJSON_AddStringToObject(p1, "passwd", p1pwd ? p1pwd : "");
+            cJSON_AddStringToObject(p1, "passwd", request_guard_masked(p1pwd));
             cJSON_AddNumberToObject(p1, "tls",    nvs_config_get_u16(NVS_CONFIG_FALLBACK_STRATUM_TLS));
             cJSON_AddStringToObject(p1, "coin_type", nvs_config_get_pool_coin_type(true));
             cJSON_AddItemToArray(pools, p1);
@@ -735,7 +761,7 @@ tcpHandlerResult_t doInfoFunc(const uint8_t type, const uint32_t tick_id, const 
         cJSON_AddStringToObject(net, "ap_psk",      "qixintech");
         cJSON_AddStringToObject(net, "ap_keymgmt",  "WPA-PSK");
         cJSON_AddStringToObject(net, "station_ssid", ssid ? ssid : "");
-        cJSON_AddStringToObject(net, "station_psk",  psk ? psk : "");
+        cJSON_AddStringToObject(net, "station_psk",  request_guard_masked(psk));
         cJSON_AddStringToObject(net, "station_keymgmt", "WPA-PSK");
         if (ssid) free(ssid);
         if (psk) free(psk);
@@ -866,7 +892,11 @@ tcpHandlerResult_t doScheduledFunc(const uint8_t type, const uint32_t tick_id, c
             int max_count = count > SCHEDULE_SLOT_COUNT ? SCHEDULE_SLOT_COUNT : count;
             bool valid = true;
             int i = 0;
-            for (i = 0; i < max_count; i++) {
+            /* every entry is checked before the first one is stored */
+            for (i = 0; valid && i < max_count; i++) {
+                valid = scheduled_slot_json_valid(cJSON_GetArrayItem(scheduleds, i));
+            }
+            for (i = 0; valid && i < max_count; i++) {
                 cJSON *item = cJSON_GetArrayItem(scheduleds, i);
                 if (!scheduled_slot_from_json(i, item)) {
                     valid = false;
@@ -1273,7 +1303,7 @@ static bool pool_parse_config(cJSON *item, pool_config_update_t *update)
         if (!cJSON_IsString(value) || value->valuestring == NULL) {
             return false;
         }
-        update->has_passwd = true;
+        update->has_passwd = !request_guard_is_mask(value->valuestring);
         update->passwd = value->valuestring;
     }
 
@@ -1363,7 +1393,7 @@ static bool pool_append_json(cJSON *pools,
     cJSON_AddStringToObject(pool, "url", url ? url : "");
     cJSON_AddNumberToObject(pool, "port", nvs_config_get_u16(port_key));
     cJSON_AddStringToObject(pool, "user", user ? user : "");
-    cJSON_AddStringToObject(pool, "passwd", passwd ? passwd : "");
+    cJSON_AddStringToObject(pool, "passwd", request_guard_masked(passwd));
     cJSON_AddNumberToObject(pool, "tls", nvs_config_get_u16(tls_key));
     cJSON_AddStringToObject(pool, "coin_type", nvs_config_get_pool_coin_type(url_key == NVS_CONFIG_FALLBACK_STRATUM_URL));
     cJSON_AddItemToArray(pools, pool);

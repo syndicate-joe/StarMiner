@@ -158,7 +158,7 @@ static int tls_http_conn_open(tls_http_conn_t *conn, const char *host, int port,
 
     esp_tls_cfg_t cfg = {
         .timeout_ms = UPGRADE_TLS_CONNECT_TIMEOUT_MS,
-        .skip_common_name = true,
+        .skip_common_name = false,
         .tls_version = ESP_TLS_VER_TLS_1_2,
 #ifdef CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
         .crt_bundle_attach = esp_crt_bundle_attach,
@@ -581,7 +581,7 @@ esp_http_client_handle_t upgrade_open_stream_client(const char *url,
 #ifdef CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
         cfg.crt_bundle_attach = esp_crt_bundle_attach;
 #endif
-        cfg.skip_cert_common_name_check = true;
+        cfg.skip_cert_common_name_check = false;
         cfg.tls_version = ESP_HTTP_CLIENT_TLS_VER_TLS_1_2;
     }
 

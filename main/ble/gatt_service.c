@@ -33,6 +33,7 @@
 #include "gatt_service.h"
 #include "nvs_config.h"
 #include "http_client/http_client.h"
+#include "request_guard.h"
 
 #define HEART_PROFILE_APP_ID 0
 #define MINER_PROFILE_APP_ID 1
@@ -785,6 +786,13 @@ static int parse_wifi_info(const char *src, wifi_info_t *info)
         sscanf(p, "P:%63[^;];", info->psk);
     }
 
+    /* the masked password, as the station setting carries it, keeps the stored one */
+    if (request_guard_is_mask(info->psk)) {
+        char *stored = nvs_config_get_string(NVS_CONFIG_WIFI_PASS);
+        snprintf(info->psk, sizeof(info->psk), "%s", stored ? stored : "");
+        free(stored);
+    }
+
     return 0;
 }
 
@@ -797,16 +805,27 @@ static esp_gatt_status_t do_data_command(const uint8_t *data, uint16_t data_len)
     esp_gatt_status_t status = ESP_GATT_OK;
     uint8_t i = 0;
 
+    if (!data || data_len < 4) {
+        return ESP_GATT_INVALID_ATTR_LEN;
+    }
     if(data[0] == ENUM_CMD_HEAD){
 
         uint8_t cmd = data[1];
         uint8_t len = data[2];
+        if (!request_guard_frame_complete(data_len, len)) {
+            return ESP_GATT_INVALID_ATTR_LEN;
+        }
         uint8_t crc = data[len+3];
         uint8_t check_crc;
         int32_t value = 0;
-        const uint8_t *p_value = &data[3];
-        for(i = 0; i < len; i++){
-            value |= data[i + 3] << i * 8;
+        /* a copy with a closing zero: commands arrive one at a time, on the Bluetooth task */
+        static uint8_t s_cmd_payload[256];
+        memcpy(s_cmd_payload, &data[3], len);
+        s_cmd_payload[len] = '\0';
+        const uint8_t *p_value = s_cmd_payload;
+        /* the numeric value of a command is at most four bytes long */
+        for(i = 0; i < len && i < 4; i++){
+            value |= (int32_t)((uint32_t)data[i + 3] << (i * 8));
         }
         check_crc = cmd ^ len;
         for(i = 0; i < len; i++){
@@ -833,7 +852,7 @@ static esp_gatt_status_t do_data_command(const uint8_t *data, uint16_t data_len)
                                             }
                                             memset(service->ud_station_url, 0, sizeof(service->ud_station_url));
                                             snprintf((char *)service->ud_station_url, sizeof(service->ud_station_url), "WIFI:S:%s;T:WPA-PSK;P:%s;H:false;;root", 
-                                                     service->wifi_info.ssid, service->wifi_info.psk);
+                                                     service->wifi_info.ssid, request_guard_masked(service->wifi_info.psk));
                                         }
 		                                    }
 		                                    break;
@@ -858,7 +877,7 @@ static esp_gatt_status_t do_data_command(const uint8_t *data, uint16_t data_len)
                                             }
                                             memset(service->ud_station_url, 0, sizeof(service->ud_station_url));
                                             snprintf((char *)service->ud_station_url, sizeof(service->ud_station_url), "WIFI:S:%s;T:WPA-PSK;P:%s;H:false;;root", 
-                                                     service->wifi_info.ssid, service->wifi_info.psk);
+                                                     service->wifi_info.ssid, request_guard_masked(service->wifi_info.psk));
                                         }
 	                                    }
 	                                    break;
@@ -1183,6 +1202,9 @@ static void miner_gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_ga
             if(!service){
                 status = ESP_GATT_NO_RESOURCES;
             }
+            else if (!service->s_ble_pair_on_connect && !is_bonded_peer()) {
+                status = ESP_GATT_INSUF_AUTHORIZATION;
+            }
             else if (param->write.offset > sizeof(service->write_buffer)) {
                 status = ESP_GATT_INVALID_OFFSET;
             } else if ((param->write.offset + param->write.len) > sizeof(service->write_buffer)) {
@@ -1256,7 +1278,11 @@ static void miner_gatts_profile_event_handler(esp_gatts_cb_event_t event, esp_ga
 	    }
         break;
     case ESP_GATTS_EXEC_WRITE_EVT:
-        status = do_data_command(service->write_buffer, service->write_buffer_len);
+        if (!service->s_ble_pair_on_connect && !is_bonded_peer()) {
+            status = ESP_GATT_INSUF_AUTHORIZATION;
+        } else {
+            status = do_data_command(service->write_buffer, service->write_buffer_len);
+        }
         ESP_LOGI(GATTS_TAG, "EXEC Write event, conn_id %d, trans_id %d, handle %d, offset %d, need_rsp %s, is_prep %s, len %d",
                  param->write.conn_id, param->write.trans_id, param->write.handle, param->write.offset, param->write.need_rsp ? "true" : "false", param->write.is_prep ? "true" : "false", param->write.len);
         ESP_LOG_BUFFER_HEX(GATTS_TAG, service->write_buffer, service->write_buffer_len);
@@ -1523,7 +1549,7 @@ void gatt_service_init(void *pvParameters, bool s_ble_pair)
 
     snprintf((char *)service->ud_softap_url, sizeof(service->ud_softap_url), "WIFI:S:%s;T:nopass;H:false;;root", service->global_STATE->SYSTEM_MODULE.ap_ssid);
     if(pass && strlen(pass) > 0){
-        snprintf((char *)service->ud_station_url, sizeof(service->ud_station_url), "WIFI:S:%s;T:WPA-PSK;P:%s;H:false;;root", ssid, pass);
+        snprintf((char *)service->ud_station_url, sizeof(service->ud_station_url), "WIFI:S:%s;T:WPA-PSK;P:%s;H:false;;root", ssid, request_guard_masked(pass));
     }
     else if(ssid && strlen(ssid) > 0){
         snprintf((char *)service->ud_station_url, sizeof(service->ud_station_url), "WIFI:S:%s;T:nopass;H:false;;root", ssid);
@@ -1581,7 +1607,7 @@ void gatt_service_init(void *pvParameters, bool s_ble_pair)
 
 
     copy_fixed_string((uint8_t *)service->secret_param.duid, sizeof(service->secret_param.duid), duid ? duid : "");
-    snprintf((char *)service->secret_param.secret_key, sizeof(service->secret_param.secret_key), secret_key ? secret_key : "NULL");
+    snprintf((char *)service->secret_param.secret_key, sizeof(service->secret_param.secret_key), "%s", secret_key ? secret_key : "NULL");
 
     snprintf((char *)service->dis_manufacturer_name, sizeof(service->dis_manufacturer_name), DEVICE_NAME_PREFIX"-%s", devicemodel ? devicemodel : "NULL");
     snprintf((char *)service->dis_model_numbel, sizeof(service->dis_model_numbel), DEVICE_NAME_PREFIX"-%s", devicemodel ? devicemodel : "NULL");

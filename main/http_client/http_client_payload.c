@@ -1,3 +1,4 @@
+#include "startup_cooling.h"
 /*************************************************************************
  * Payload builder for the device status report (heart)
  ************************************************************************/
@@ -12,11 +13,14 @@
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "app_version.h"
+#include "http_server.h"
 #include "nvs_config.h"
 #include "cJSON.h"
 #include "http_client_internal.h"
 #include "runtime_error.h"
 #include "network_monitor.h"
+#include "system.h"
+#include "voltage_tuning.h"
 
 static GlobalState *s_global_state = NULL;
 static const char HEART_STATIC_FALLBACK[] = "{\"code\":0,\"tick\":0,\"control_enable\":false,\"wan_ip\":\"0.0.0.0\",\"wireless_ip\":\"0.0.0.0\",\"work_mode\":\"unknow\",\"power_mode\":\"unknow\",\"error-code\":[]}";
@@ -427,8 +431,7 @@ char *http_payload_build_heart(void)
     cJSON_AddStringToObject(obj, "wan_ip", wan_ip);
     cJSON_AddStringToObject(obj, "wireless_ip", wlan_ip);
 
-    cJSON_AddStringToObject(obj, "led_status",
-                            led_status_to_string(s_global_state ? s_global_state->SYSTEM_MODULE.led_status : LED_STATUS_NORMAL));
+    cJSON_AddStringToObject(obj, "led_status", led_status_to_string(SYSTEM_get_led_status(system)));
     cJSON_AddStringToObject(obj, "work_mode",
                             work_mode_to_string(get_effective_work_mode()));
     cJSON_AddStringToObject(obj, "power_mode",
@@ -460,6 +463,12 @@ char *http_payload_build_heart(void)
                            pm ? pm->core_voltage_mv / 1000.0 : 0.0,
                            3);
         add_number_or_zero(power, "iout", has_input_monitor, pm ? pm->current / 1000.0 : 0.0, 3);
+        uint16_t configured_voltage_mv = 0;
+        if (s_global_state) {
+            POWER_MANAGEMENT_get_active_settings(s_global_state, NULL, &configured_voltage_mv);
+        }
+        cJSON_AddNumberToObject(power, "vout_cfg", configured_voltage_mv / 1000.0);
+        cJSON_AddBoolToObject(power, "vt_en", voltage_tuning_is_enabled(s_global_state));
         cJSON_AddItemToObject(obj, "power", power);
     }
 
@@ -475,6 +484,18 @@ char *http_payload_build_heart(void)
 
     cJSON *thermal = cJSON_CreateObject();
     if (thermal) {
+        float ambi_temp_init = startup_cooling_get_initial(s_global_state);
+        if (isfinite(ambi_temp_init)) {
+            cJSON_AddNumberToObject(thermal, "ambi_temp_init", round_to_2dp(ambi_temp_init));
+        } else {
+            cJSON_AddNullToObject(thermal, "ambi_temp_init");
+        }
+        float ambi_temp = pm ? pm->ambi_temp : NAN;
+        if (isfinite(ambi_temp)) {
+            cJSON_AddNumberToObject(thermal, "ambi_temp", round_to_2dp(ambi_temp));
+        } else {
+            cJSON_AddNullToObject(thermal, "ambi_temp");
+        }
         double asic_temp = -1.0;
         if (pm && pm->chip_temp_avg >= 0.0) {
             asic_temp = pm->chip_temp_avg;
@@ -491,6 +512,9 @@ char *http_payload_build_heart(void)
 
         cJSON_AddNumberToObject(thermal, "target_temp", round_to_1dp(pm ? pm->target_temp : 0.0));
         cJSON_AddNumberToObject(thermal, "min_duty", pm ? pm->min_duty : 0);
+        cJSON_AddNumberToObject(thermal, "fan_duty", round_to_1dp(pm ? pm->fan_perc : 0.0));
+        cJSON_AddNumberToObject(thermal, "sub_fan_duty",
+                               round_to_1dp(pm && s_global_state && s_global_state->DEVICE_CONFIG.EMC2302 ? pm->fan_perc : 0.0));
         cJSON_AddBoolToObject(thermal, "auto_ctrl", pm ? pm->auto_ctrl : false);
         cJSON_AddBoolToObject(thermal,
                               "sub_fan_link",
@@ -527,9 +551,11 @@ char *http_payload_build_heart(void)
         cJSON_AddNumberToObject(summary, "fan-speed-out", pm ? pm->fan_rpm : 0);
         cJSON *board_temp = cJSON_CreateArray();
         if (board_temp) {
-            cJSON_AddItemToArray(board_temp, cJSON_CreateNumber(chip_temp));
-            cJSON_AddItemToArray(board_temp, cJSON_CreateNumber(chip_temp));
-            cJSON_AddItemToArray(board_temp, cJSON_CreateNumber(chip_temp));
+            double ambi_temp = pm ? pm->ambi_temp : NAN;
+            for (int i = 0; i < 3; ++i) {
+                cJSON_AddItemToArray(board_temp, isfinite(ambi_temp) ?
+                    cJSON_CreateNumber(round_to_2dp(ambi_temp)) : cJSON_CreateNull());
+            }
             cJSON_AddItemToObject(summary, "board-temperature", board_temp);
         }
         cJSON_AddNumberToObject(summary, "chip-temp-min", chip_temp);
@@ -566,7 +592,11 @@ char *http_payload_build_heart(void)
         app_version_get(app_version, sizeof(app_version));
 
         const char *upgrade_status = (system && system->upgrade_status[0] != '\0') ? system->upgrade_status : "";
-        const char *upgrade_hw = (system && system->upgrade_hw_version[0] != '\0') ? system->upgrade_hw_version : (hw ? hw : "");
+        const char *fallback_hw = hw;
+        if (hw && strcmp(hw, "601a") == 0 && device_config_is_hw_version_v5()) {
+            fallback_hw = "602a";
+        }
+        const char *upgrade_hw = (system && system->upgrade_hw_version[0] != '\0') ? system->upgrade_hw_version : (fallback_hw ? fallback_hw : "");
         const char *upgrade_sdk = (system && system->upgrade_sdk_version[0] != '\0') ? system->upgrade_sdk_version : esp_get_idf_version();
         const char *upgrade_app = (system && system->upgrade_app_version[0] != '\0') ? system->upgrade_app_version : app_version;
         const char *upgrade_model = (system && system->upgrade_model[0] != '\0') ? system->upgrade_model : (model ? model : "");

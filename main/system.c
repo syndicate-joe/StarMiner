@@ -1,3 +1,4 @@
+#include "startup_cooling.h"
 #include <inttypes.h>
 #include <math.h>
 #include <stdint.h>
@@ -29,6 +30,7 @@
 #include "input.h"
 #include "screen.h"
 #include "vcore.h"
+#include "voltage_tuning.h"
 #include "thermal.h"
 #include "utils.h"
 #include "asic_reset.h"
@@ -36,9 +38,45 @@
 #include "work_queue.h"
 #include "http_client/http_client.h"
 #include "network_monitor.h"
+#include "factory/factory_settings.h"
 
 static const char * TAG = "system";
 static const uint32_t CLOCK_SYNC_VALID_EPOCH = 1700000000U;
+static const int64_t IDENTIFY_DURATION_US = 30000000LL;
+static portMUX_TYPE s_identify_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_power_restart_mux = portMUX_INITIALIZER_UNLOCKED;
+
+void SYSTEM_set_identify(SystemModule *module, bool enabled)
+{
+    portENTER_CRITICAL(&s_identify_mux);
+    module->identify_deadline_us = enabled ? esp_timer_get_time() + IDENTIFY_DURATION_US : 0;
+    portEXIT_CRITICAL(&s_identify_mux);
+}
+
+bool SYSTEM_toggle_identify(SystemModule *module)
+{
+    portENTER_CRITICAL(&s_identify_mux);
+    const int64_t now = esp_timer_get_time();
+    const bool enabled = module->identify_deadline_us <= now;
+    module->identify_deadline_us = enabled ? now + IDENTIFY_DURATION_US : 0;
+    portEXIT_CRITICAL(&s_identify_mux);
+    return enabled;
+}
+
+bool SYSTEM_identify_active(const SystemModule *module)
+{
+    if (!module) return false;
+    portENTER_CRITICAL(&s_identify_mux);
+    const int64_t deadline = module->identify_deadline_us;
+    portEXIT_CRITICAL(&s_identify_mux);
+    return deadline > esp_timer_get_time();
+}
+
+LedStatus SYSTEM_get_led_status(const SystemModule *module)
+{
+    if (!module) return LED_STATUS_NORMAL;
+    return SYSTEM_identify_active(module) ? LED_STATUS_FLASH : module->base_led_status;
+}
 
 //local function prototypes
 static esp_err_t ensure_overheat_mode_config();
@@ -69,9 +107,9 @@ void SYSTEM_init_system(GlobalState * GLOBAL_STATE)
     module->lastClockSync = (now >= CLOCK_SYNC_VALID_EPOCH) ? (uint32_t)now : 0;
     module->boot_time_valid = false;
     module->block_found = false;
-    module->identify_mode_time_ms = 0;
+    module->identify_deadline_us = 0;
     module->sleep_fan_fullspeed_time_ms = 0;
-    module->led_status = LED_STATUS_NORMAL;
+    module->base_led_status = LED_STATUS_NORMAL;
     module->is_firmware_update = false;
     module->upgrade_report_to_server = false;
     module->firmware_update_filename[0] = '\0';
@@ -86,10 +124,15 @@ void SYSTEM_init_system(GlobalState * GLOBAL_STATE)
     module->upgrade_app_version[0] = '\0';
     module->upgrade_model[0] = '\0';
 
-    GLOBAL_STATE->SELF_TEST_UI_MODULE.error_msg = NULL;
-    GLOBAL_STATE->SELF_TEST_UI_MODULE.message = NULL;
-    GLOBAL_STATE->SELF_TEST_UI_MODULE.result = NULL;
-    GLOBAL_STATE->SELF_TEST_UI_MODULE.finished = NULL;
+    SelfTestUiModule *self_test_ui = &GLOBAL_STATE->SELF_TEST_UI_MODULE;
+    self_test_ui->error_msg = NULL;
+    self_test_ui->message = NULL;
+    self_test_ui->result = NULL;
+    self_test_ui->finished = NULL;
+    self_test_ui->text_mutex = xSemaphoreCreateMutexStatic(&self_test_ui->text_mutex_storage);
+    if (self_test_ui->text_mutex == NULL) {
+        ESP_LOGE(TAG, "Failed to create self-test UI text mutex");
+    }
     
     // Initialize network address strings
     strcpy(module->ip_addr_str, "");
@@ -98,6 +141,7 @@ void SYSTEM_init_system(GlobalState * GLOBAL_STATE)
     module->wifi_rssi_dbm = -128;
     module->control_enable = true;
     module->sleep_mode_active = false;
+    module->manual_power_restart_pending = false;
     
     // set the pool url
     module->pool_url = nvs_config_get_string(NVS_CONFIG_STRATUM_URL);
@@ -158,8 +202,19 @@ void SYSTEM_init_system(GlobalState * GLOBAL_STATE)
     pthread_mutex_init(&GLOBAL_STATE->transport_lock, NULL);
 }
 
+static esp_err_t system_clear_tuning_memory_on_worker(void *context)
+{
+    (void)context;
+    return voltage_tuning_clear_memory();
+}
+
 void SYSTEM_factory_reset_with_restart(bool restart_after_reset)
 {
+    // Stop stale tuning writes and erase Flash on the existing internal-stack NVS worker.
+    esp_err_t err = nvs_config_run_sync(system_clear_tuning_memory_on_worker, NULL);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to clear voltage tuning memory during factory reset: %s", esp_err_to_name(err));
+    }
     nvs_config_set_string(NVS_CONFIG_WIFI_SSID, "");
     nvs_config_set_string(NVS_CONFIG_WIFI_PASS, "");
     system_reset_pool_config_to_factory_defaults();
@@ -168,7 +223,9 @@ void SYSTEM_factory_reset_with_restart(bool restart_after_reset)
     nvs_config_set_bool(NVS_CONFIG_HTTP_SERVER_REGISTER, false);
     nvs_config_set_bool(NVS_CONFIG_HTTP_SERVER_BIND_USER, false);
     nvs_config_set_bool(NVS_CONFIG_OVERHEAT_MODE, false);
+    nvs_config_set_u16(NVS_CONFIG_VOLTAGE_TUNING_EVAL_S, VOLTAGE_TUNING_EVAL_NORMAL_MIN_S);
     nvs_config_set_bool(NVS_CONFIG_AUTO_FAN_SPEED, true);
+    nvs_config_set_u16(NVS_CONFIG_TEMP_TARGET, 60);
     nvs_config_set_u16(NVS_CONFIG_MANUAL_FAN_SPEED, 100);
     nvs_config_set_u16(NVS_CONFIG_COMMON_WORK_MODE, 0);
     nvs_config_set_u16(NVS_CONFIG_COMMON_SCHEDULED_ON_HOUR, 0);
@@ -207,6 +264,10 @@ void SYSTEM_factory_reset_with_restart(bool restart_after_reset)
     nvs_config_set_u16(NVS_CONFIG_COMMON_SCHEDULED5_OFF_HOUR, 0);
     nvs_config_set_u16(NVS_CONFIG_COMMON_SCHEDULED5_OFF_MIN, 0);
     nvs_config_set_u16(NVS_CONFIG_COMMON_SCHEDULED5_OFF_SEC, 0);
+    nvs_config_set_float(NVS_CONFIG_FACTORY_PT_FREQ, FACTORY_AGING_DEFAULT_FREQUENCY_MHZ);
+    nvs_config_set_u16(NVS_CONFIG_FACTORY_PT_VOLTAGE, FACTORY_AGING_DEFAULT_VOLTAGE_MV);
+    nvs_config_set_bool(NVS_CONFIG_FACTORY_FINAL_TEST_TEMP_HISTORY_ENABLED, false);
+    nvs_config_set_u16(NVS_CONFIG_FACTORY_FINAL_TEST_TEMP_HISTORY_INTERVAL, 1);
     if (restart_after_reset) {
         ESP_LOGI(TAG, "Factory reset complete. Restarting...");
         vTaskDelay(2000 / portTICK_PERIOD_MS);
@@ -341,18 +402,10 @@ void SYSTEM_prepare_for_power_restart(GlobalState *GLOBAL_STATE)
     module->sleep_fan_fullspeed_time_ms = 0;
 
     GLOBAL_STATE->abandon_work = 0;
-    GLOBAL_STATE->ASIC_initalized = true;
+    // This path reboots shortly afterwards. Startup power belongs to ASIC initialization.
+    GLOBAL_STATE->ASIC_initalized = false;
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.disabled = false;
-
-    uint16_t core_voltage_mv = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
-    if (VCORE_set_voltage(GLOBAL_STATE, (float)core_voltage_mv / 1000.0f) != ESP_OK) {
-        ESP_LOGW(TAG, "VCORE_set_voltage(%u mV) failed when preparing power restart", (unsigned)core_voltage_mv);
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(100));
-    if (asic_reset() != ESP_OK) {
-        ESP_LOGW(TAG, "asic_reset failed when preparing power restart");
-    }
+    voltage_tuning_invalidate();
 }
 
 void SYSTEM_prepare_for_power_on_restart(GlobalState *GLOBAL_STATE)
@@ -369,6 +422,26 @@ void SYSTEM_prepare_for_power_on_restart(GlobalState *GLOBAL_STATE)
     GLOBAL_STATE->abandon_work = 0;
     GLOBAL_STATE->ASIC_initalized = false;
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.disabled = false;
+}
+
+void SYSTEM_mark_manual_power_restart(GlobalState *state)
+{
+    if (!state) return;
+
+    portENTER_CRITICAL(&s_power_restart_mux);
+    state->SYSTEM_MODULE.manual_power_restart_pending = true;
+    portEXIT_CRITICAL(&s_power_restart_mux);
+}
+
+bool SYSTEM_resume_scheduled_power_on(GlobalState *state)
+{
+    portENTER_CRITICAL(&s_power_restart_mux);
+    const bool resume = state->SYSTEM_MODULE.sleep_mode_active && !state->SYSTEM_MODULE.manual_power_restart_pending;
+    if (resume) {
+        SYSTEM_prepare_for_power_on_restart(state);
+    }
+    portEXIT_CRITICAL(&s_power_restart_mux);
+    return resume;
 }
 
 void SYSTEM_restart_now(void)
@@ -393,32 +466,52 @@ void SYSTEM_restart_after_delay_ms(uint32_t delay_ms)
     esp_restart();
 }
 
-esp_err_t SYSTEM_init_peripherals(GlobalState * GLOBAL_STATE) {
-    
+esp_err_t SYSTEM_init_boot_peripherals(GlobalState *GLOBAL_STATE)
+{
     ESP_RETURN_ON_ERROR(gpio_install_isr_service(0), TAG, "Error installing ISR service");
-
-    // Initialize the core voltage regulator
-    ESP_RETURN_ON_ERROR(VCORE_init(GLOBAL_STATE), TAG, "VCORE init failed!");
-
-    ESP_RETURN_ON_ERROR(Thermal_init(&GLOBAL_STATE->DEVICE_CONFIG), TAG, "Thermal init failed!");
-
-    vTaskDelay(500 / portTICK_PERIOD_MS);
-
-    // Ensure overheat_mode config exists
-    ESP_RETURN_ON_ERROR(ensure_overheat_mode_config(), TAG, "Failed to ensure overheat_mode config");
-
     ESP_RETURN_ON_ERROR(display_init(GLOBAL_STATE), TAG, "Display init failed!");
+    ESP_RETURN_ON_ERROR(input_init(NULL, NULL), TAG, "Input init failed!");
+    ESP_LOGI(TAG, "Boot display/input initialized");
+    return ESP_OK;
+}
 
-    if (GLOBAL_STATE->SYSTEM_MODULE.is_screen_active) {
-        ESP_RETURN_ON_ERROR(input_init(screen_button_press, SYSTEM_factory_reset), TAG, "Input init failed!");
-    } else {
-        ESP_LOGI(TAG, "No screen active, register button long-press only");
-        ESP_RETURN_ON_ERROR(input_init(NULL, SYSTEM_factory_reset), TAG, "Input init failed!");
+esp_err_t SYSTEM_init_runtime_peripherals(GlobalState *GLOBAL_STATE)
+{
+    esp_err_t first_error = ESP_OK;
+    esp_err_t err;
+
+    err = VCORE_init(GLOBAL_STATE);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "VCORE init failed: %s", esp_err_to_name(err));
+        first_error = err;
     }
 
-    ESP_RETURN_ON_ERROR(screen_start(GLOBAL_STATE), TAG, "Screen start failed!");
+    err = Thermal_init(&GLOBAL_STATE->DEVICE_CONFIG);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Thermal init failed: %s", esp_err_to_name(err));
+        if (first_error == ESP_OK) first_error = err;
+    }
 
-    return ESP_OK;
+    err = startup_cooling_begin(GLOBAL_STATE, first_error);
+    if (err != ESP_OK && first_error == ESP_OK) first_error = err;
+
+    vTaskDelay(pdMS_TO_TICKS(500));
+
+    err = ensure_overheat_mode_config();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to ensure overheat_mode config: %s", esp_err_to_name(err));
+        if (first_error == ESP_OK) first_error = err;
+    }
+
+    err = screen_start(GLOBAL_STATE);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Screen start failed: %s", esp_err_to_name(err));
+        if (first_error == ESP_OK) first_error = err;
+    }
+
+    ESP_LOGI(TAG, "Runtime power/thermal/screen initialization complete (result=%s)",
+             esp_err_to_name(first_error));
+    return first_error;
 }
 
 void SYSTEM_notify_accepted_share(GlobalState * GLOBAL_STATE)

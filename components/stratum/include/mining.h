@@ -27,6 +27,10 @@ typedef struct
     bool is_other_coin;
 } bm_job;
 
+// Allocate task-owned work in PSRAM. Identifiers must be NULL or owned by this job.
+bm_job *bm_job_alloc(void);
+// Replace identifiers only after both copies are allocated; leave them unchanged on failure.
+bool bm_job_set_identifiers(bm_job *job, const char *jobid, const char *extranonce2);
 void free_bm_job(bm_job *job);
 
 void calculate_coinbase_tx_hash(const char *coinbase_1, const char *coinbase_2,

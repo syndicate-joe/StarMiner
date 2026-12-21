@@ -27,6 +27,12 @@ typedef enum {
 #define MQTT_DIAG_TOPIC_MAX_LEN 128
 #define MQTT_DIAG_CLIENT_ID_MAX_LEN 13
 
+/* Buffer sizes include NUL; URI also allows the mqtts:// prefix. */
+#define MQTT_HOST_MAX_LEN 256
+#define MQTT_URI_MAX_LEN (MQTT_HOST_MAX_LEN + 8)
+#define MQTT_USER_MAX_LEN 256
+#define MQTT_PASS_MAX_LEN 256
+
 typedef struct {
     mqtt_status_e status;
     mqtt_health_e health;
@@ -51,7 +57,8 @@ int mqtt_client_init(const char *host,
                      uint8_t pub_topic_num,
                      const char *const *sub_topics,
                      uint8_t sub_topic_num,
-                     const char *ca_cert_pem);
+                     const char *ca_cert_pem,
+                     bool tls_verify_hostname);
 
 void mqtt_client_deinit(void);
 

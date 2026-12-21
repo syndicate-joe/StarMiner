@@ -20,10 +20,12 @@
 #include "errcode.h"
 #include "tcp_handler.h"
 #include "nvs_config.h"
+#include "voltage_tuning_config.h"
 #include "http_client/http_client.h"
 #include "mqtt/mqtt_client.h"
 #include "thermal.h"
 #include "system.h"
+#include "startup_cooling.h"
 #include "device_config.h"
 #include "display.h"
 #include "tasks/power_management_task.h"
@@ -66,21 +68,6 @@ static bool config_find_setting(const char *name, NvsConfigKey *key_out, Setting
                 *setting_out = setting;
             }
             return true;
-        }
-    }
-    return false;
-}
-
-static bool config_object_has_duplicate_names(const cJSON *object)
-{
-    for (const cJSON *item = object ? object->child : NULL; item; item = item->next) {
-        if (!item->string) {
-            return true;
-        }
-        for (const cJSON *other = item->next; other; other = other->next) {
-            if (other->string && strcmp(item->string, other->string) == 0) {
-                return true;
-            }
         }
     }
     return false;
@@ -248,15 +235,21 @@ tcpHandlerResult_t doConfigSetFunc(const uint8_t type,
                                    const char *body)
 {
     cJSON *root = body ? cJSON_Parse(body) : NULL;
-    if (!cJSON_IsObject(root) || !root->child || config_object_has_duplicate_names(root)) {
+    if (!cJSON_IsObject(root) || !root->child) {
         cJSON_Delete(root);
         return config_build_response(type, tick, path, ERR_INVALID_PARAM, NULL);
     }
 
-    for (cJSON *item = root->child; item; item = item->next) {
+    for (cJSON *item = root->child, *next; item; item = next) {
+        next = item->next;
         NvsConfigKey key;
         Settings *setting = NULL;
-        if (!config_find_setting(item->string, &key, &setting) ||
+        if (!config_find_setting(item->string, &key, &setting)) {
+            // Only registered fields may reach the shared tuning configuration parser.
+            cJSON_Delete(cJSON_DetachItemViaPointer(root, item));
+            continue;
+        }
+        if (item != cJSON_GetObjectItemCaseSensitive(root, item->string) ||
             !config_validate_value(key, setting, item)) {
             ESP_LOGW(TAG, "config_set invalid parameter: %s", item->string ? item->string : "(null)");
             cJSON_Delete(root);
@@ -264,10 +257,21 @@ tcpHandlerResult_t doConfigSetFunc(const uint8_t type,
         }
     }
 
+    VoltageTuningConfig tuning;
+    const char *tuning_error = voltage_tuning_config_apply(tcp_handler_get_global_state(), VT_CONFIG_NORMAL,
+                                                           root, UINT16_MAX, &tuning);
+    if (tuning_error) {
+        cJSON_Delete(root);
+        return config_build_response(type, tick, path,
+                                     strcmp(tuning_error, "storage_error") == 0 ? ERR_FAIL : ERR_INVALID_PARAM, NULL);
+    }
+
     for (cJSON *item = root->child; item; item = item->next) {
         NvsConfigKey key;
         Settings *setting = NULL;
-        if (config_find_setting(item->string, &key, &setting)) {
+        if (config_find_setting(item->string, &key, &setting) &&
+            key != NVS_CONFIG_ASIC_VOLTAGE && key != NVS_CONFIG_ASIC_FREQUENCY &&
+            key != NVS_CONFIG_VOLTAGE_TUNING_ENABLED) {
             config_set_value(key, setting, item);
         }
     }
@@ -298,9 +302,13 @@ tcpHandlerResult_t doConfigGetFunc(const uint8_t type,
         cJSON *name = cJSON_GetArrayItem(keys, i);
         NvsConfigKey key;
         Settings *setting = NULL;
-        if (!cJSON_IsString(name) || !name->valuestring ||
-            !config_find_setting(name->valuestring, &key, &setting) ||
-            cJSON_GetObjectItemCaseSensitive(param, name->valuestring) != NULL ||
+        if (!cJSON_IsString(name) || !name->valuestring || !name->valuestring[0]) {
+            cJSON_Delete(param);
+            cJSON_Delete(keys);
+            return config_build_response(type, tick, path, ERR_INVALID_PARAM, NULL);
+        }
+        if (!config_find_setting(name->valuestring, &key, &setting)) continue;
+        if (cJSON_GetObjectItemCaseSensitive(param, name->valuestring) != NULL ||
             !config_add_current_value(param, key, setting)) {
             ESP_LOGW(TAG, "config_get invalid parameter at index %d", i);
             cJSON_Delete(param);
@@ -459,6 +467,16 @@ static void power_on_restart_task(void *arg)
     SYSTEM_restart_after_delay_ms(RESTART_FEEDBACK_DELAY_MS);
 }
 
+static void schedule_power_on_restart(GlobalState *state, const char *task_name)
+{
+    if (xTaskCreate(power_on_restart_task, task_name, 3072, state, tskIDLE_PRIORITY + 1, NULL) == pdPASS) {
+        return;
+    }
+
+    ESP_LOGW(TAG, "Unable to create %s task, restarting directly", task_name);
+    SYSTEM_restart_now();
+}
+
 static void apply_sleep_state(GlobalState *global_state)
 {
     SYSTEM_prepare_for_sleep(global_state, true);
@@ -467,11 +485,6 @@ static void apply_sleep_state(GlobalState *global_state)
 static void apply_normal_state(GlobalState *global_state)
 {
     SYSTEM_prepare_for_power_restart(global_state);
-}
-
-static void mark_normal_mode_for_reboot(GlobalState *global_state)
-{
-    SYSTEM_prepare_for_power_on_restart(global_state);
 }
 
 static void force_normal_work_mode(void)
@@ -648,7 +661,7 @@ tcpHandlerResult_t doInfoFunc(const uint8_t type, const uint32_t tick_id, const 
     cJSON_AddStringToObject(obj, "work_mode", work_mode_to_string(wm));
     cJSON_AddStringToObject(obj, "power_mode", power_mode_to_string(nvs_config_get_u16(NVS_CONFIG_COMMON_POWER_MODE)));
     cJSON_AddStringToObject(obj, "led_status",
-                            led_status_to_string(global ? global->SYSTEM_MODULE.led_status : LED_STATUS_NORMAL));
+                            led_status_to_string(SYSTEM_get_led_status(global ? &global->SYSTEM_MODULE : NULL)));
 
     // scheduleds (6 items)
     cJSON *scheduleds = cJSON_CreateArray();
@@ -1065,8 +1078,15 @@ tcpHandlerResult_t doPowerOnFunc(const uint8_t type, const uint32_t tick_id, con
     if(obj){
         const bool blocked = external_restart_is_blocked();
         if (!blocked) {
+            GlobalState *global_state = tcp_handler_get_global_state();
+            SYSTEM_mark_manual_power_restart(global_state);
+            // Hold an unfinished startup in sleep until the delayed reboot.
+            if (global_state && !global_state->SYSTEM_MODULE.sleep_mode_active &&
+                startup_cooling_is_starting(global_state)) {
+                SYSTEM_prepare_for_sleep(global_state, false);
+            }
             force_normal_work_mode();
-            mark_normal_mode_for_reboot(tcp_handler_get_global_state());
+            (void)nvs_config_wait_pending(NVS_CONFIG_ACTION_WAIT_MS);
         }
         add_external_restart_result(obj, blocked);
         if(type == TH_TYPE_HTTP_GET || type == TH_TYPE_HTTP_POST){
@@ -1077,14 +1097,8 @@ tcpHandlerResult_t doPowerOnFunc(const uint8_t type, const uint32_t tick_id, con
         cJSON_Delete(obj);
         obj = NULL;
         R.Size = R.Result ? strlen(R.Result) : 0;
-        if (!blocked &&
-            xTaskCreate(power_on_restart_task,
-                        "cmd_power_on_restart",
-                        3072,
-                        (void *)tcp_handler_get_global_state(),
-                        tskIDLE_PRIORITY + 1,
-                        NULL) != pdPASS) {
-            ESP_LOGW(TAG, "failed to create power_on restart task");
+        if (!blocked) {
+            schedule_power_on_restart(tcp_handler_get_global_state(), "cmd_power_on_restart");
         }
     }
     return R;
@@ -1095,9 +1109,10 @@ tcpHandlerResult_t doMinerRebootFunc(const uint8_t type, const uint32_t tick_id,
     if(obj){
         const bool blocked = external_restart_is_blocked();
         if (!blocked) {
+            SYSTEM_mark_manual_power_restart(tcp_handler_get_global_state());
             force_normal_work_mode();
             apply_sleep_state(tcp_handler_get_global_state());
-            mark_normal_mode_for_reboot(tcp_handler_get_global_state());
+            (void)nvs_config_wait_pending(NVS_CONFIG_ACTION_WAIT_MS);
         }
         add_external_restart_result(obj, blocked);
         if(type == TH_TYPE_HTTP_GET || type == TH_TYPE_HTTP_POST){
@@ -1108,13 +1123,8 @@ tcpHandlerResult_t doMinerRebootFunc(const uint8_t type, const uint32_t tick_id,
         cJSON_Delete(obj);
         obj = NULL;
         R.Size = R.Result ? strlen(R.Result) : 0;
-        if (!blocked && xTaskCreate(power_on_restart_task,
-                        "cmd_miner_reboot",
-                        3072,
-                        (void *)tcp_handler_get_global_state(),
-                        tskIDLE_PRIORITY + 1,
-                        NULL) != pdPASS) {
-            ESP_LOGW(TAG, "failed to create miner reboot task");
+        if (!blocked) {
+            schedule_power_on_restart(tcp_handler_get_global_state(), "cmd_miner_reboot");
         }
     }
     return R;
@@ -1144,9 +1154,10 @@ tcpHandlerResult_t doPowerRestartFunc(const uint8_t type, const uint32_t tick_id
     if(obj){
         const bool blocked = external_restart_is_blocked();
         if (!blocked) {
+            SYSTEM_mark_manual_power_restart(tcp_handler_get_global_state());
             force_normal_work_mode();
             apply_sleep_state(tcp_handler_get_global_state());
-            mark_normal_mode_for_reboot(tcp_handler_get_global_state());
+            (void)nvs_config_wait_pending(NVS_CONFIG_ACTION_WAIT_MS);
         }
         add_external_restart_result(obj, blocked);
         if(type == TH_TYPE_HTTP_GET || type == TH_TYPE_HTTP_POST){
@@ -1157,13 +1168,8 @@ tcpHandlerResult_t doPowerRestartFunc(const uint8_t type, const uint32_t tick_id
         cJSON_Delete(obj);
         obj = NULL;
         R.Size = R.Result ? strlen(R.Result) : 0;
-        if (!blocked && xTaskCreate(power_on_restart_task,
-                        "cmd_power_restart",
-                        3072,
-                        (void *)tcp_handler_get_global_state(),
-                        tskIDLE_PRIORITY + 1,
-                        NULL) != pdPASS) {
-            ESP_LOGW(TAG, "failed to create restart task");
+        if (!blocked) {
+            schedule_power_on_restart(tcp_handler_get_global_state(), "cmd_power_restart");
         }
     }
     return R;

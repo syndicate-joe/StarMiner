@@ -174,7 +174,7 @@ void BM1397_send_hash_frequency(float target_freq)
 
     vTaskDelay(10 / portTICK_PERIOD_MS);
 
-    ESP_LOGI(TAG, "Setting Frequency to %g MHz (%g)", target_freq, frequency);
+    frequency_transition_log_step(TAG, target_freq, frequency);
 }
 
 uint8_t BM1397_init(float frequency, uint16_t asic_count, uint16_t difficulty)
@@ -224,7 +224,7 @@ uint8_t BM1397_init(float frequency, uint16_t asic_count, uint16_t difficulty)
     BM1397_set_default_baud();
 
     //ramp up the hash frequency
-    do_frequency_transition(frequency, BM1397_send_hash_frequency);
+    if (!do_frequency_transition(frequency, BM1397_send_hash_frequency)) return 0;
 
     return chip_counter;
 }
@@ -365,11 +365,6 @@ task_result *BM1397_process_work(void *pvParameters)
     result.nonce = asic_result.job.nonce;
     result.rolled_version = rolled_version;
     result.asic_nr = asic_nr;
-
-    uint8_t core_id = (uint8_t)((nonce_h >> 25) & 0x7f);
-    uint8_t small_core_id = asic_result.job.id & 0x0f;
-
-    ESP_LOGI(TAG, "Job ID: %02X, Asic nr: %d, Core: %d/%d, Ver: %08" PRIX32, rx_job_id, asic_nr, core_id, small_core_id, rolled_version);    
 
     return &result;
 }

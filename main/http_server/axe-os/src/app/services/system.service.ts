@@ -16,6 +16,18 @@ export interface ISystemBindingStatus {
   bindUser: boolean;
 }
 
+export interface IVoltageTuningPoint {
+  frequency_mhz: number;
+  voltage_mv: number;
+  ceiling_mv: number;
+  floor_mv?: number;
+  baseline_ghs: number;
+}
+export interface IVoltageTuningMemory {
+  capacity: number;
+  points: IVoltageTuningPoint[];
+}
+
 @Injectable({
   providedIn: 'root'
 })
@@ -25,6 +37,15 @@ export class SystemService {
     private httpClient: HttpClient
   ) { }
 
+  public getVoltageTuningMemory(uri = ''): Observable<IVoltageTuningMemory> {
+    return this.httpClient.get<IVoltageTuningMemory>(`${uri}/api/system/voltage-tuning`).pipe(timeout(15000));
+  }
+
+  public updateVoltageTuningMemory(uri: string, action: 'delete' | 'clear', frequency?: number): Observable<{ success: boolean }> {
+    const body = action === 'clear' ? { action } : { action, frequency_mhz: frequency };
+    return this.httpClient.post<{ success: boolean }>(`${uri}/api/system/voltage-tuning`, body).pipe(timeout(15000));
+  }
+
   public getInfo(uri: string = ''): Observable<ISystemInfo> {
     if (environment.production) {
       return this.httpClient.get<ISystemInfo>(`${uri}/api/system/info`).pipe(timeout(5000));
@@ -33,11 +54,104 @@ export class SystemService {
     // Mock data for development
     return of(
       {
+        voltageTuningEnabled: true,
+        voltageTuningForcesAutoFan: true,
+        selfTestActive: 0,
+        selfTestParams: {
+          time: 600,
+          freq: 525,
+          vol: 1150,
+          power_min: 10,
+          power_max: 30,
+          ghs_min: 900,
+          ghs_max: 9999,
+          errorPercentage_min: 0,
+          errorPercentage_max: 100,
+          errorPercentage_delay: 120,
+          error_percentage_target_err_count: 15,
+          error_percentage_hashrate_min: 900,
+          power_target_err_count: 15,
+          fan_rpm_min: 0,
+          fan_rpm_max: 65535,
+          fan_target_err_count: 15,
+          pool_detect_timeout: 60,
+          wifi_disconnect_timeout: 60,
+          target_temp: 60,
+          temp_target_err_count: 5,
+          temp_history_enabled: false,
+          temp_history_interval_s: 5,
+          asicFrequency: 525,
+          asicVoltage: 1150,
+          is_auto_clear: 1,
+          error_code: 0,
+          error_msg: "null",
+          is_finished: 0,
+          is_success: 0,
+          is_confirm: 0,
+          last_ghs: 0,
+          last_power: 0,
+          aging_elapsed: 0,
+          voltageTuningEnabled: true,
+          pid_autofanspeed: true,
+          pid_temptarget: 60,
+          pid_manualFanSpeed: 100,
+          fan_mode: "auto" as const,
+          power_status: {
+            status: 0,
+            status_vout: 0,
+            status_iout: 0,
+            status_input: 0,
+            status_temperature: 0,
+            status_cml: 0,
+            status_other: 0,
+            status_mfr_specific: 0
+          }
+        },
+        finalTest2Params: {
+          start_mode: "MANUAL" as const,
+          time: 1800,
+          freq: 600,
+          vol: 1150,
+          power_min: 10,
+          power_max: 30,
+          ghs_min: 900,
+          ghs_max: 1800,
+          errorPercentage_min: 0,
+          errorPercentage_max: 100,
+          errorPercentage_delay: 120,
+          error_percentage_target_err_count: 15,
+          error_percentage_hashrate_min: 900,
+          power_target_err_count: 20,
+          fan_rpm_min: 0,
+          fan_rpm_max: 65535,
+          fan_target_err_count: 15,
+          target_temp: 60,
+          temp_target_err_count: 5,
+          temp_history_enabled: false,
+          temp_history_interval_s: 5,
+          retry_on_failure: true,
+          voltageTuningEnabled: true,
+          pid_autofanspeed: true,
+          pid_temptarget: 60,
+          pid_manualFanSpeed: 100,
+          fan_mode: "auto" as const,
+          is_finished: 0,
+          is_success: 0,
+          error_code: 0,
+          error_msg: "",
+          last_power: 0,
+          last_ghs: 0,
+          aging_elapsed: 0
+        },
         power: 11.670000076293945,
         voltage: 5208.75,
         current: 2237.5,
         temp: 60,
         temp2: 60,
+        ambi_temp: 25,
+        startup_status: 'none' as const,
+        startup_frequency_mhz: null,
+        startup_voltage_mv: null,
         vrTemp: 45,
         maxPower: 25,
         nominalVoltage: 5,
@@ -96,6 +210,7 @@ export class SystemService {
         poolConnectionInfo: "IPv4 (TLS)",
         frequency: 485,
         version: "v2.12.0",
+        webVersion: "v2.12.0",
         axeOSVersion: "v2.12.0",
         idfVersion: "v5.5.1",
         resetReason: "Power-on reset",
@@ -110,6 +225,7 @@ export class SystemService {
         fanspeed: 50,
         manualFanSpeed: 70,
         temptarget: 60,
+        vtStage: 3 as const,
         statsFrequency: 30,
         fanrpm: 3583,
         fan2rpm: 4146,

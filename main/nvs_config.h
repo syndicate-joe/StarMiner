@@ -3,7 +3,22 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "esp_err.h"
+
+#define VOLTAGE_TUNING_EVAL_NORMAL_MIN_S 120U
+#define VOLTAGE_TUNING_EVAL_AGING_MIN_S 30U
+#define VOLTAGE_TUNING_EVAL_MAX_S 600U
+#define VOLTAGE_TUNING_WARMUP_DEFAULT_S 60U
+#define VOLTAGE_TUNING_WARMUP_MAX_S 600U
+#define VOLTAGE_TUNING_TARGET_MIN_C 60U
+#define VOLTAGE_TUNING_TARGET_MAX_C 66U
+#define VOLTAGE_TUNING_TARGET_DEFAULT_C 60U
+#define VOLTAGE_TUNING_MIN_MV 1000U
+#define VOLTAGE_TUNING_DEFAULT_MAX_MV 1200U
+#define FAN_DEFAULT_TARGET_C 60U
+#define FAN_DEFAULT_MIN_PERCENT 25U
+#define FAN_DEFAULT_MIN_PERCENT_V5 10U
 
 typedef enum {
     NVS_CONFIG_WIFI_SSID,
@@ -76,16 +91,23 @@ typedef enum {
     NVS_CONFIG_DUID,
     NVS_CONFIG_PN,
     NVS_CONFIG_MANUAL_FACTORY_AUTO_START,
+    NVS_CONFIG_FACTORY_PT_FREQ,
+    NVS_CONFIG_FACTORY_PT_VOLTAGE,
     NVS_CONFIG_FACTORY_PT_FAN_SPEED_MIN,
     NVS_CONFIG_FACTORY_PT_FAN_SPEED_MAX,
     NVS_CONFIG_FACTORY_PT_POWER_MIN,
     NVS_CONFIG_FACTORY_PT_POWER_MAX,
+    NVS_CONFIG_FACTORY_PT_TEMP_MAX,
     NVS_CONFIG_FACTORY_FAN_CURVE_TARGET_RPM,
     NVS_CONFIG_FACTORY_FAN_CURVE_MIN_RPM,
     NVS_CONFIG_FACTORY_FAN_CURVE_MAX_RPM,
     NVS_CONFIG_FACTORY_FAN_CURVE_DUTY_POINTS,
     NVS_CONFIG_FACTORY_MULTI_FAN,
+    NVS_CONFIG_FACTORY_PT_FINISHED,
+    NVS_CONFIG_FACTORY_PT_SUCCESS,
     NVS_CONFIG_FACTORY_FINAL_TEST,
+    NVS_CONFIG_FACTORY_FINAL_TEST_FINISHED,
+    NVS_CONFIG_FACTORY_FINAL_TEST_SUCCESS,
     NVS_CONFIG_FACTORY_FINAL_TEST_AUTO_CLEAR,
     NVS_CONFIG_FACTORY_FINAL_TEST_TIME_MIN,
     NVS_CONFIG_FACTORY_FINAL_TEST_FREQ,
@@ -100,11 +122,51 @@ typedef enum {
     NVS_CONFIG_FACTORY_FINAL_TEST_ERROR_PERCENTAGE_TARGET_ERR_COUNT,
     NVS_CONFIG_FACTORY_FINAL_TEST_ERROR_PERCENTAGE_HASHRATE_MIN,
     NVS_CONFIG_FACTORY_FINAL_TEST_POWER_TARGET_ERR_COUNT,
+    NVS_CONFIG_FACTORY_FINAL_TEST_FAN_RPM_MIN,
+    NVS_CONFIG_FACTORY_FINAL_TEST_FAN_RPM_MAX,
+    NVS_CONFIG_FACTORY_FINAL_TEST_FAN_TARGET_ERR_COUNT,
     NVS_CONFIG_FACTORY_FINAL_TEST_POOL_DETECT_TIMEOUT,
+    NVS_CONFIG_FACTORY_FINAL_TEST_WIFI_DISCONNECT_TIMEOUT,
     NVS_CONFIG_FACTORY_FINAL_TEST_TARGET_TEMP,
     NVS_CONFIG_FACTORY_FINAL_TEST_POWER,
     NVS_CONFIG_FACTORY_FINAL_TEST_GHS,
     NVS_CONFIG_FACTORY_FINAL_TEST_TEMP_TARGET_ERR_COUNT,
+    NVS_CONFIG_FACTORY_FINAL_TEST_TEMP_HISTORY_ENABLED,
+    NVS_CONFIG_FACTORY_FINAL_TEST_TEMP_HISTORY_INTERVAL,
+    NVS_CONFIG_FACTORY_FT2_START_MODE,
+    NVS_CONFIG_FACTORY_FT2_TIME_MIN,
+    NVS_CONFIG_FACTORY_FT2_FREQ,
+    NVS_CONFIG_FACTORY_FT2_VOLTAGE,
+    NVS_CONFIG_FACTORY_FT2_POWER_MIN,
+    NVS_CONFIG_FACTORY_FT2_POWER_MAX,
+    NVS_CONFIG_FACTORY_FT2_GHS_MIN,
+    NVS_CONFIG_FACTORY_FT2_GHS_MAX,
+    NVS_CONFIG_FACTORY_FT2_ERROR_PERCENTAGE_MIN,
+    NVS_CONFIG_FACTORY_FT2_ERROR_PERCENTAGE_MAX,
+    NVS_CONFIG_FACTORY_FT2_ERROR_PERCENTAGE_DELAY,
+    NVS_CONFIG_FACTORY_FT2_ERROR_TARGET_COUNT,
+    NVS_CONFIG_FACTORY_FT2_ERROR_HASHRATE_MIN,
+    NVS_CONFIG_FACTORY_FT2_POWER_TARGET_COUNT,
+    NVS_CONFIG_FACTORY_FT2_FAN_RPM_MIN,
+    NVS_CONFIG_FACTORY_FT2_FAN_RPM_MAX,
+    NVS_CONFIG_FACTORY_FT2_FAN_TARGET_COUNT,
+    NVS_CONFIG_FACTORY_FT2_TARGET_TEMP,
+    NVS_CONFIG_FACTORY_FT2_TEMP_TARGET_COUNT,
+    NVS_CONFIG_FACTORY_FT2_TEMP_HISTORY_ENABLED,
+    NVS_CONFIG_FACTORY_FT2_TEMP_HISTORY_INTERVAL,
+    NVS_CONFIG_FACTORY_FT2_RETRY_ON_FAILURE,
+    NVS_CONFIG_FACTORY_FT2_FINISHED,
+    NVS_CONFIG_FACTORY_FT2_SUCCESS,
+    NVS_CONFIG_FACTORY_FT2_ERROR_CODE,
+    NVS_CONFIG_FACTORY_FT2_ERROR_MSG,
+    NVS_CONFIG_FACTORY_FT2_POWER,
+    NVS_CONFIG_FACTORY_FT2_GHS,
+    NVS_CONFIG_FACTORY_FT2_ELAPSED,
+    NVS_CONFIG_FACTORY_FT2_RISE_RESULT_FLAGS,
+    NVS_CONFIG_FACTORY_FT2_RISE_RESULT_INIT_AVG,
+    NVS_CONFIG_FACTORY_FT2_RISE_RESULT_LOCAL_AVG,
+    NVS_CONFIG_FACTORY_FT2_RISE_RESULT_INIT_PEAK,
+    NVS_CONFIG_FACTORY_FT2_RISE_RESULT_LOCAL_PEAK,
     NVS_CONFIG_SECRET_KEY,
     NVS_CONFIG_HTTP_SERVER_URL,
     NVS_CONFIG_HTTP_SERVER_REGISTER,
@@ -150,6 +212,63 @@ typedef enum {
     NVS_CONFIG_COMMON_POWER_MODE,
     NVS_CONFIG_FACTORY_SKIP_ITEMS,
     NVS_CONFIG_HTTP_SERVER_BIND_USER,
+    NVS_CONFIG_VOLTAGE_TUNING_ENABLED,
+    NVS_CONFIG_FACTORY_SERIAL_ENABLED,
+    NVS_CONFIG_FACTORY_FINAL_TEST_VOLTAGE_TUNING_ENABLED,
+    NVS_CONFIG_FACTORY_FT2_VOLTAGE_TUNING_ENABLED,
+    NVS_CONFIG_FACTORY_FT2_PWR_TEMP_HISTORY_ENABLED,
+    NVS_CONFIG_AMBI_TEMP_INIT,
+    NVS_CONFIG_AMBI_TEMP_INIT_VALID,
+    NVS_CONFIG_FACTORY_FINAL_TEST_AMBI_TEMP_INIT,
+    NVS_CONFIG_FACTORY_FINAL_TEST_AMBI_TEMP_INIT_VALID,
+    NVS_CONFIG_FACTORY_FT2_AMBI_TEMP_INIT,
+    NVS_CONFIG_FACTORY_FT2_AMBI_TEMP_INIT_VALID,
+    NVS_CONFIG_FACTORY_FT2_STARTUP_COOLING_S,
+    NVS_CONFIG_FACTORY_FINAL_TEST_STARTUP_COOLING_S,
+    NVS_CONFIG_FACTORY_FINAL_TEST_STARTUP_COOLING_MODE,
+    NVS_CONFIG_FACTORY_FINAL_TEST_STARTUP_COOLING_TEMP,
+    NVS_CONFIG_FACTORY_FT2_STARTUP_COOLING_MODE,
+    NVS_CONFIG_FACTORY_FT2_STARTUP_COOLING_TEMP,
+    NVS_CONFIG_VOLTAGE_TUNING_EVAL_S,
+    NVS_CONFIG_FACTORY_FINAL_TEST_VOLTAGE_TUNING_EVAL_S,
+    NVS_CONFIG_FACTORY_FT2_VOLTAGE_TUNING_EVAL_S,
+    NVS_CONFIG_FACTORY_FT2_STARTUP_PREPARE_S,
+    NVS_CONFIG_FACTORY_PT_LEAKAGE,
+    NVS_CONFIG_FACTORY_CONFIG_MIGRATED,
+    NVS_CONFIG_FACTORY_FINAL_TEST_VT_STATUS,
+    NVS_CONFIG_FACTORY_FT2_VT_STATUS,
+    NVS_CONFIG_VT_DIRECTION,
+    NVS_CONFIG_FT_VT_DIRECTION,
+    NVS_CONFIG_FT2_VT_DIRECTION,
+    NVS_CONFIG_VT_MIN_MV,
+    NVS_CONFIG_FT_VT_MIN_MV,
+    NVS_CONFIG_FT2_VT_MIN_MV,
+    NVS_CONFIG_VT_MAX_MV,
+    NVS_CONFIG_FT_VT_MAX_MV,
+    NVS_CONFIG_FT2_VT_MAX_MV,
+    NVS_CONFIG_FT_VT_REPROBE,
+    NVS_CONFIG_FT2_VT_REPROBE,
+    NVS_CONFIG_FACTORY_PT_HASHRATE_MIN_PERCENT,
+    NVS_CONFIG_VT_WARMUP_S,
+    NVS_CONFIG_FT_VT_WARMUP_S,
+    NVS_CONFIG_FT2_VT_WARMUP_S,
+    NVS_CONFIG_VT_TARGET_TEMP,
+    NVS_CONFIG_FT_VT_TARGET_TEMP,
+    NVS_CONFIG_FT2_VT_TARGET_TEMP,
+    NVS_CONFIG_PT_RESET_MV,
+    NVS_CONFIG_PT_RESET_MIN_MA,
+    NVS_CONFIG_PT_RESET_MAX_MA,
+    NVS_CONFIG_PT_RESET_SETTLE_MS,
+    NVS_CONFIG_FT2_JUDGE_SELF,
+    NVS_CONFIG_FT2_RISE_START_S,
+    NVS_CONFIG_FT2_RISE_END_S,
+    NVS_CONFIG_FT2_RISE_INIT_AVG,
+    NVS_CONFIG_FT2_RISE_LOCAL_AVG,
+    NVS_CONFIG_FT2_RISE_INIT_PEAK,
+    NVS_CONFIG_FT2_RISE_LOCAL_PEAK,
+    NVS_CONFIG_FT_VT_DEFAULT_FAN,
+    NVS_CONFIG_FT2_VT_DEFAULT_FAN,
+    NVS_CONFIG_FT_VT_FORCE_SCREENING,
     NVS_CONFIG_COUNT
 } NvsConfigKey;
 
@@ -182,6 +301,12 @@ typedef struct {
 } Settings;
 
 esp_err_t nvs_config_init(void);
+// Run Flash operations on the existing internal-stack NVS worker and wait for completion.
+// The caller must not hold locks needed by operation; operation must not enqueue NVS writes.
+esp_err_t nvs_config_run_sync(esp_err_t (*operation)(void *), void *context);
+#define NVS_CONFIG_ACTION_WAIT_MS 3000U
+// Wait for earlier queue entries to be processed within a single timeout.
+esp_err_t nvs_config_wait_pending(uint32_t timeout_ms);
 bool nvs_config_coin_type_valid(const char *value);
 const char *nvs_config_get_pool_coin_type(bool fallback);
 
@@ -189,17 +314,36 @@ char * nvs_config_get_string(NvsConfigKey key);
 void nvs_config_set_string(NvsConfigKey key, const char * value);
 esp_err_t nvs_config_set_string_sync(NvsConfigKey key, const char * value);
 uint16_t nvs_config_get_u16(NvsConfigKey key);
+esp_err_t nvs_config_init_min_fan_speed(uint16_t default_percent);
 void nvs_config_set_u16(NvsConfigKey key, uint16_t value);
 esp_err_t nvs_config_set_u16_sync(NvsConfigKey key, uint16_t value);
+typedef struct {
+    NvsConfigKey key;
+    ConfigValue value;
+} NvsSettingWrite;
+// On the NVS worker, publish cached values only after all writes complete.
+// Operating voltage callers also hold the voltage target lock.
+esp_err_t nvs_config_set_group_on_worker(const NvsSettingWrite *writes, size_t count, uint32_t *revision);
+// Boot migration helpers, called only during nvs_config_init().
+esp_err_t nvs_config_set_group_on_init(const NvsSettingWrite *writes, size_t count);
+esp_err_t nvs_config_migrate_group_on_init(const NvsSettingWrite *writes, size_t count);
+esp_err_t nvs_config_reset_group_on_init(const NvsConfigKey *keys, size_t count);
+esp_err_t nvs_config_get_stored_u64_on_init(NvsConfigKey key, uint64_t *value);
+uint32_t nvs_config_get_group(const NvsConfigKey *keys, ConfigValue *values, size_t count, const uint32_t *revision);
+// Serialize the grouped operating target publication with individual hardware voltage writes.
+void nvs_config_voltage_target_lock(void);
+void nvs_config_voltage_target_unlock(void);
 int32_t nvs_config_get_i32(NvsConfigKey key);
 void nvs_config_set_i32(NvsConfigKey key, int32_t value);
 uint64_t nvs_config_get_u64(NvsConfigKey key);
 void nvs_config_set_u64(NvsConfigKey key, uint64_t value);
+esp_err_t nvs_config_set_u64_sync(NvsConfigKey key, uint64_t value);
 float nvs_config_get_float(NvsConfigKey key);
 void nvs_config_set_float(NvsConfigKey key, float value);
 esp_err_t nvs_config_set_float_sync(NvsConfigKey key, float value);
 bool nvs_config_get_bool(NvsConfigKey key);
 void nvs_config_set_bool(NvsConfigKey key, bool value);
+esp_err_t nvs_config_set_bool_sync(NvsConfigKey key, bool value);
 Settings *nvs_config_get_settings(NvsConfigKey key);
 
 #endif // MAIN_NVS_CONFIG_H

@@ -7,6 +7,9 @@
 </ng-template>
 
 <ng-container *ngIf="info$ | async as info">
+    <p-message *ngIf="startupMessage(info) as startupText" severity="info"
+        [text]="startupText" styleClass="w-full mb-3 py-3 border-round-lg" />
+
     <ng-container *ngFor="let message of messages">
         <p-message
             [severity]="message.severity"

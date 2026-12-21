@@ -15,5 +15,6 @@ uint16_t Thermal_get_fan2_speed(DeviceConfig * DEVICE_CONFIG);
 float Thermal_get_chip_temp(GlobalState * GLOBAL_STATE);
 float Thermal_get_chip_temp_sensor(GlobalState * GLOBAL_STATE);
 float Thermal_get_chip_temp2(GlobalState * GLOBAL_STATE);
+float Thermal_get_ambient_temp(const DeviceConfig *device_config);
 
 #endif // THERMAL_H

@@ -15,6 +15,7 @@
 #include "esp_crt_bundle.h"
 #include "utils.h"
 #include "esp_timer.h"
+#include "esp_attr.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -29,7 +30,7 @@ static char * json_rpc_buffer = NULL;
 static size_t json_rpc_buffer_size = 0;
 static int last_parsed_request_id = -1;
 
-static RequestTiming request_timings[MAX_REQUEST_IDS];
+static EXT_RAM_BSS_ATTR RequestTiming request_timings[MAX_REQUEST_IDS];
 static bool initialized = false;
 
 static void init_request_timings() {

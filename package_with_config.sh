@@ -600,6 +600,18 @@ set_selftest_value_in_config() {
         BEGIN {
             updated = 0
         }
+        function write_tuning_defaults() {
+            if (!seen["vt_max_mv"]) print "vt_max_mv", "data", "u16", 1200
+            if (!seen["ft_vt_max_mv"]) print "ft_vt_max_mv", "data", "u16", 1200
+            if (!seen["ft2_vt_max_mv"]) print "ft2_vt_max_mv", "data", "u16", 1200
+        }
+        $2 == "namespace" {
+            if (main_namespace) write_tuning_defaults()
+            main_namespace = ($1 == "main")
+        }
+        main_namespace && $2 == "data" {
+            seen[$1] = 1
+        }
         $1 == "selftest" {
             $2 = "data"
             $3 = "u16"
@@ -610,6 +622,7 @@ set_selftest_value_in_config() {
             print
         }
         END {
+            if (main_namespace) write_tuning_defaults()
             if (!updated) {
                 print "selftest", "data", "u16", selftest_value
             }
@@ -627,7 +640,6 @@ prepare_efuse_backfill_sdkconfig_defaults() {
             cat sdkconfig.defaults
         fi
         printf '\nCONFIG_EFUSE_BACKFILL_ONLY=y\n'
-        printf 'CONFIG_FACTORY_USB_SERIAL_ENABLED=n\n'
     } > "$output_path"
 }
 

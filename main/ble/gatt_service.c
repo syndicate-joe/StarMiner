@@ -1590,7 +1590,11 @@ void gatt_service_init(void *pvParameters, bool s_ble_pair)
     snprintf((char *)service->ui_name, sizeof(service->ui_name), DEVICE_NAME_PREFIX);
     snprintf((char *)service->ui_model_numbel, sizeof(service->ui_model_numbel), DEVICE_NAME_PREFIX"-%s", devicemodel ? devicemodel : "NULL");
     snprintf((char *)service->ui_firmware_revision, sizeof(service->ui_firmware_revision), "%s", appversion[0] ? appversion : "v0.0.0");
-    snprintf((char *)service->ui_hardware_revision, sizeof(service->ui_hardware_revision), boardversion ? boardversion : "v0.0.0"); 
+    const char *hardware_revision = boardversion;
+    if (boardversion && strcmp(boardversion, "601a") == 0 && device_config_is_hw_version_v5()) {
+        hardware_revision = "602a";
+    }
+    snprintf((char *)service->ui_hardware_revision, sizeof(service->ui_hardware_revision), "%s", hardware_revision ? hardware_revision : "v0.0.0");
     snprintf((char *)service->ui_software_revision, sizeof(service->ui_software_revision), "%s", appversion[0] ? appversion : "v0.0.0");
     snprintf((char *)service->ui_manufacture_name, sizeof(service->ui_manufacture_name), DEVICE_NAME_PREFIX"-%s", devicemodel ? devicemodel : "NULL");
     snprintf((char *)service->ui_product_name, sizeof(service->ui_product_name), devicemodel ? devicemodel : "NULL");

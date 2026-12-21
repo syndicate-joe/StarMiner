@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <math.h>
 #include "esp_log.h"
 #include "esp_check.h"
 
@@ -41,6 +42,7 @@ static const uint8_t EMC2101_DEFAULT_PWM_EFFECTIVE_SETTING_MAX = 0x17 * 2;
 #endif
 
 static i2c_master_dev_handle_t emc2101_dev_handle;
+static bool local_temp_ready;
 
 static int temp_offset;
 
@@ -145,6 +147,7 @@ static uint8_t emc2101_effective_setting_max(uint8_t pwm_freq_reg)
  */
 esp_err_t EMC2101_init(int temp_offset_param)
 {
+    local_temp_ready = false;
     ESP_LOGI(TAG, "Initializing EMC2101 (Temperature offset: %d° C)", temp_offset_param);
 
     temp_offset = temp_offset_param;
@@ -246,6 +249,7 @@ esp_err_t EMC2101_init(int temp_offset_param)
     // //set conversion rate
     // ESP_ERROR_CHECK(i2c_bitaxe_register_write_byte(emc2101_dev_handle, EMC2101_REG_DATA_RATE, EMC2101_DEFAULT_DATARATE));
 
+    local_temp_ready = true;
     return ESP_OK;
 }
 
@@ -398,4 +402,19 @@ float EMC2101_get_internal_temp(void)
         return -1;
     }
     return (float) temp + temp_offset;
+}
+
+float EMC2101_get_ambient_temp(void)
+{
+    uint8_t msb = 0, lsb = 0;
+    if (!local_temp_ready ||
+        i2c_bitaxe_register_read(emc2101_dev_handle, EMC2101_INTERNAL_TEMP, &msb, 1) != ESP_OK) {
+        return NAN;
+    }
+    if (chip_type == CHIP_CTF2301B &&
+        i2c_bitaxe_register_read(emc2101_dev_handle, CTF2301B_LOCAL_TEMP_LSB, &lsb, 1) != ESP_OK) {
+        return NAN;
+    }
+    // Local die temperature has its own calibration; do not apply the ASIC offset.
+    return (float)(int8_t)msb + (float)(lsb >> 4) / 16.0f;
 }

@@ -6,7 +6,9 @@
  ************************************************************************/
 
 #include <stdio.h>
+#include <unistd.h>
 #include <string.h>
+#include <math.h>
 
 #include "cJSON.h"
 
@@ -22,13 +24,45 @@
 #include "factory/factory_session.h"
 #include "factory/factory_settings.h"
 #include "nvs_config.h"
+#include "screen.h"
 
 extern cJSON *cJSON_AddFloatToObject(cJSON * const object, const char * const name, const float number);
 extern cJSON *cJSON_CreateFloat(float number);
 
+static bool s_factory_log_level_captured = false;
+static esp_log_level_t s_factory_log_level = ESP_LOG_INFO;
+
 static bool factory_session_ready(void)
 {
     return factory_session_results() != NULL && factory_session_get_global_state() != NULL;
+}
+
+bool factory_protocol_tests_passed(void)
+{
+    const bool pt_passed =
+        nvs_config_get_bool(NVS_CONFIG_FACTORY_PT_FINISHED) &&
+        nvs_config_get_bool(NVS_CONFIG_FACTORY_PT_SUCCESS);
+    const bool ft_passed =
+        nvs_config_get_bool(NVS_CONFIG_FACTORY_FINAL_TEST_FINISHED) &&
+        nvs_config_get_bool(NVS_CONFIG_FACTORY_FINAL_TEST_SUCCESS);
+    const bool ft2_passed =
+        nvs_config_get_bool(NVS_CONFIG_FACTORY_FT2_FINISHED) &&
+        nvs_config_get_bool(NVS_CONFIG_FACTORY_FT2_SUCCESS);
+
+    /*
+     * finished is a commit marker.  A reset between the separate NVS writes
+     * may leave success=true while finished=false; such a partial record must
+     * never close the factory protocol gate.
+     */
+    return pt_passed && ft_passed && ft2_passed;
+}
+
+bool factory_protocol_gate_open(void)
+{
+    if (factory_session_get_active_mode() != FACTORY_TEST_MODE_NONE) {
+        return true;
+    }
+    return !factory_protocol_tests_passed();
 }
 
 static void factory_protocol_handle_restart_only(uint32_t tick, const char *cmd, cJSON *root)
@@ -56,6 +90,7 @@ static void factory_protocol_handle_restart_only(uint32_t tick, const char *cmd,
     }
 
     nvs_config_set_bool(NVS_CONFIG_SELF_TEST, true);
+    (void)nvs_config_wait_pending(NVS_CONFIG_ACTION_WAIT_MS);
     factory_send_cmd_response(tick, cmd, true, ERR_OK, NULL);
     vTaskDelay(pdMS_TO_TICKS(1000));
     esp_restart();
@@ -121,10 +156,32 @@ const char *factory_progress_to_str(factory_test_progress_t p)
 
 void factory_protocol_init(void *pvParameters)
 {
+    if (!s_factory_log_level_captured) {
+        s_factory_log_level = esp_log_level_get("*");
+        s_factory_log_level_captured = true;
+    }
     if (factory_session_init((GlobalState *)pvParameters) != ESP_OK) {
         ESP_LOGE("FACTORY_PROTOCOL", "init factory session failed");
         return;
     }
+}
+
+void factory_protocol_disable_logs(void)
+{
+    if (!s_factory_log_level_captured) {
+        s_factory_log_level = esp_log_level_get("*");
+        s_factory_log_level_captured = true;
+    }
+    esp_log_level_set("*", ESP_LOG_NONE);
+}
+
+void factory_protocol_enable_logs(void)
+{
+    if (!s_factory_log_level_captured) {
+        s_factory_log_level = esp_log_level_get("*");
+        s_factory_log_level_captured = true;
+    }
+    esp_log_level_set("*", s_factory_log_level);
 }
 
 void factory_test_update_start()
@@ -295,6 +352,11 @@ void factory_send_auto_report(uint32_t tick, uint16_t id, uint16_t num,
     cJSON_AddNumberToObject(root, "code", code);
     cJSON_AddFloatToObject(root, "c_value", result.value);
     cJSON_AddFloatToObject(root, "asic_temp_c", telemetry.asic_temp_c);
+    if (isfinite(telemetry.ambi_temp)) {
+        cJSON_AddFloatToObject(root, "ambi_temp", telemetry.ambi_temp);
+    } else {
+        cJSON_AddNullToObject(root, "ambi_temp");
+    }
     cJSON_AddNumberToObject(root, "fan_speed_rpm", telemetry.fan_speed_rpm);
     cJSON_AddNumberToObject(root, "core_voltage_mv", telemetry.core_voltage_mv);
     cJSON_AddFloatToObject(root, "core_power_w", telemetry.core_power_w);
@@ -312,7 +374,44 @@ void factory_send_auto_report(uint32_t tick, uint16_t id, uint16_t num,
                (unsigned)tick,
                factory_test_item_to_str(item));
     }
+    // End USB transfers even when the report occupies complete 64-byte packets.
+    fflush(stdout);
+    fsync(fileno(stdout));
     cJSON_Delete(root);
+}
+
+static void factory_protocol_handle_display(uint32_t tick, const char *cmd, cJSON *root, const char *json_str)
+{
+    cJSON *param = cJSON_GetObjectItem(root, "param");
+    cJSON *text = cJSON_GetObjectItem(param, "text");
+    cJSON *timeout = cJSON_GetObjectItem(param, "timeout_s");
+    if (!cJSON_IsObject(param) || !cJSON_IsString(text) ||
+        strlen(text->valuestring) > SCREEN_DISPLAY_TEXT_MAX_BYTES ||
+        !cJSON_IsNumber(timeout) || !isfinite(timeout->valuedouble) ||
+        timeout->valuedouble < 0 || timeout->valuedouble > UINT32_MAX ||
+        floor(timeout->valuedouble) != timeout->valuedouble) {
+        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
+        return;
+    }
+
+    /* cJSON stores strings as C strings: reject decoded NUL instead of truncating. */
+    for (const char *p = json_str; *p; ++p) {
+        if (*p == '\\') {
+            if (strncmp(p + 1, "u0000", 5) == 0) {
+                factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
+                return;
+            }
+            if (p[1]) {
+                ++p;
+            }
+        }
+    }
+
+    esp_err_t err = screen_display_text(text->valuestring, (uint32_t)timeout->valuedouble);
+    factory_send_cmd_response(tick, cmd, err == ESP_OK,
+                              err == ESP_OK ? ERR_OK :
+                              err == ESP_ERR_INVALID_ARG ? ERR_INVALID_PARAM : ERR_INVALID_STATE,
+                              NULL);
 }
 
 void factory_protocol_handle_json(const char *json_str)
@@ -326,6 +425,17 @@ void factory_protocol_handle_json(const char *json_str)
     cJSON *cmd = cJSON_GetObjectItem(root, "cmd");
 
     if (!cJSON_IsNumber(tick) || !cJSON_IsString(cmd)) {
+        cJSON_Delete(root);
+        return;
+    }
+
+    if (!factory_protocol_gate_open()) {
+        cJSON_Delete(root);
+        return;
+    }
+
+    if (strcmp(cmd->valuestring, "/factory/display") == 0) {
+        factory_protocol_handle_display((uint32_t)tick->valuedouble, cmd->valuestring, root, json_str);
         cJSON_Delete(root);
         return;
     }

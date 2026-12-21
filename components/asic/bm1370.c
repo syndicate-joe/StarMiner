@@ -156,10 +156,10 @@ void BM1370_send_hash_frequency(float target_freq)
 
     _send_BM1370(TYPE_CMD | GROUP_ALL | CMD_WRITE, freqbuf, 6, BM1370_SERIALTX_DEBUG);
 
-    ESP_LOGI(TAG, "Setting Frequency to %g MHz (%g)", target_freq, frequency);
+    frequency_transition_log_step(TAG, target_freq, frequency);
 }
 
-uint8_t BM1370_init(float frequency, uint16_t asic_count, uint16_t difficulty)
+static uint8_t init_chip(float frequency, uint16_t asic_count, uint16_t difficulty, bool recovery)
 {
     // set version mask
     for (int i = 0; i < 3; i++) {
@@ -254,7 +254,8 @@ uint8_t BM1370_init(float frequency, uint16_t asic_count, uint16_t difficulty)
     _send_BM1370((TYPE_CMD | GROUP_ALL | CMD_WRITE), (uint8_t[]){0x00, 0x3C, 0x80, 0x00, 0x8D, 0xEE}, 6, BM1370_SERIALTX_DEBUG);
 
     //ramp up the hash frequency
-    do_frequency_transition(frequency, BM1370_send_hash_frequency);
+    if (!(recovery ? do_frequency_recovery(frequency, BM1370_send_hash_frequency)
+                 : do_frequency_transition(frequency, BM1370_send_hash_frequency))) return 0;
 
     //register 10 is still a bit of a mystery. discussion: https://github.com/bitaxeorg/ESP-Miner/pull/167
 
@@ -267,6 +268,16 @@ uint8_t BM1370_init(float frequency, uint16_t asic_count, uint16_t difficulty)
     _send_BM1370((TYPE_CMD | GROUP_ALL | CMD_WRITE), set_10_hash_counting, 6, BM1370_SERIALTX_DEBUG);
 
     return chip_counter;
+}
+
+uint8_t BM1370_init(float frequency, uint16_t asic_count, uint16_t difficulty)
+{
+    return init_chip(frequency, asic_count, difficulty, false);
+}
+
+uint8_t BM1370_init_for_tuning(float frequency, uint16_t asic_count, uint16_t difficulty)
+{
+    return init_chip(frequency, asic_count, difficulty, true);
 }
 
 // static void _send_read_address(void)
@@ -357,10 +368,7 @@ task_result * BM1370_process_work(void * pvParameters)
     uint8_t job_id = (asic_result.job.id & 0xf0) >> 1;
     uint32_t nonce_h = ntohl(asic_result.job.nonce);
     uint8_t asic_nr = (uint8_t)((nonce_h >> 17) & 0xff) / address_interval; // Asic address is encoded in the next 8 bits
-    uint8_t core_id = (uint8_t)((nonce_h >> 25) & 0x7f); // BM1370 has 80 cores, so it should be coded on 7 bits
-    uint8_t small_core_id = asic_result.job.id & 0x0f; // BM1370 has 16 small cores, so it should be coded on 4 bits
     uint32_t version_bits = (ntohs(asic_result.job.version) << 13); // shift the 16 bit value left 13
-    ESP_LOGI(TAG, "Job ID: %02X, Asic nr: %d, Core: %d/%d, Ver: %08" PRIX32, job_id, asic_nr, core_id, small_core_id, version_bits);
 
     GlobalState * GLOBAL_STATE = (GlobalState *) pvParameters;
 

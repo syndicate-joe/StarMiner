@@ -19,6 +19,7 @@
 #include "errcode.h"
 #include "tcp_handler.h"
 #include "nvs_config.h"
+#include "system.h"
 #include "upgrade/upgrade_manager.h"
 
 typedef struct _tcpHandlerType {
@@ -401,14 +402,12 @@ static tcpHandlerResult_t doCmdFunc(const uint8_t type, const uint32_t tick, con
         cJSON_AddItemToObject(obj, "status", cJSON_CreateString("ok"));
     } else if (!strcmp(path, "/api/v1/led_start")) {
         if (s_global_state) {
-            s_global_state->SYSTEM_MODULE.identify_mode_time_ms = 30000;
-            s_global_state->SYSTEM_MODULE.led_status = LED_STATUS_FLASH;
+            SYSTEM_set_identify(&s_global_state->SYSTEM_MODULE, true);
         }
         cJSON_AddItemToObject(obj, "led_status", cJSON_CreateString("flash"));
     } else if (!strcmp(path, "/api/v1/led_stop")) {
         if (s_global_state) {
-            s_global_state->SYSTEM_MODULE.identify_mode_time_ms = 500;
-            s_global_state->SYSTEM_MODULE.led_status = LED_STATUS_NORMAL;
+            SYSTEM_set_identify(&s_global_state->SYSTEM_MODULE, false);
         }
         cJSON_AddItemToObject(obj, "led_status", cJSON_CreateString("normal"));
     } else if (!strcmp(path, "/api/v1/upgrade")) {

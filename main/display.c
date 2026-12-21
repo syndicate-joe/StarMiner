@@ -5,6 +5,7 @@
 #include "esp_timer.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_interface.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_check.h"
@@ -27,6 +28,7 @@
 #define LCD_PARAM_BITS         8
 #define DISPLAY_UPGRADE_LOCK_RETRY_COUNT 5
 #define DISPLAY_UPGRADE_LOCK_WAIT_MS     1000
+#define DISPLAY_RETRY_INTERVAL_US        500000LL
 
 static const char * TAG = "display";
 static const char * LVGL_TAG = "lvgl";
@@ -37,6 +39,55 @@ static lv_display_t *lvgl_display_handle = NULL;
 static bool display_state_on = false;
 static bool lvgl_port_active = false;
 static bool lvgl_display_port_added = false;
+static esp_err_t (*panel_draw_bitmap)(esp_lcd_panel_t *, int, int, int, int, const void *);
+static bool display_retry_pending = false;
+static int64_t display_retry_after_us = 0;
+
+/* SSD1306/SSD1309 I2C completes synchronously: an error has no completion callback.
+ * All retry state is accessed under the LVGL lock, including install/remove. */
+static esp_err_t display_draw_bitmap(esp_lcd_panel_t *panel, int x1, int y1,
+                                     int x2, int y2, const void *pixels)
+{
+    if (display_retry_pending && esp_timer_get_time() < display_retry_after_us) {
+        lv_display_flush_ready(lvgl_display_handle);
+        return ESP_FAIL;
+    }
+
+    esp_err_t err = panel_draw_bitmap(panel, x1, y1, x2, y2, pixels);
+    if (err != ESP_OK) {
+        lv_display_flush_ready(lvgl_display_handle);
+        if (!display_retry_pending) {
+            ESP_LOGW(TAG, "Display flush failed (%s); retrying after 500 ms", esp_err_to_name(err));
+        }
+        display_retry_pending = true;
+        display_retry_after_us = esp_timer_get_time() + DISPLAY_RETRY_INTERVAL_US;
+    } else if (display_retry_pending) {
+        /* The normal IO callback already released this successful flush. */
+        display_retry_pending = false;
+        display_retry_after_us = 0;
+        ESP_LOGI(TAG, "Display flush recovered");
+    }
+    return err;
+}
+
+void display_retry_refresh(void)
+{
+    if (display_retry_pending && lvgl_display_handle &&
+        esp_timer_get_time() >= display_retry_after_us) {
+        /* Render the current scene, never replay a saved (possibly expired) frame. */
+        lv_obj_invalidate(lv_display_get_layer_sys(lvgl_display_handle));
+    }
+}
+
+static void display_retry_detach(void)
+{
+    if (panel_draw_bitmap) {
+        panel_handle->draw_bitmap = panel_draw_bitmap;
+        panel_draw_bitmap = NULL;
+    }
+    display_retry_pending = false;
+    display_retry_after_us = 0;
+}
 
 static lv_theme_t theme;
 static lv_style_t scr_style;
@@ -212,15 +263,27 @@ esp_err_t display_init(void * pvParameters)
         }
     };
 
+    /* add_disp also takes this recursive lock; keep the first flush from racing
+     * with binding the display handle and installing the panel wrapper. */
+    if (!lvgl_port_lock(0)) {
+        return ESP_FAIL;
+    }
     lvgl_display_handle = lvgl_port_add_disp(&disp_cfg);
     if (!lvgl_display_handle) { // Check if disp is NULL
         ESP_LOGE(TAG, "lvgl_port_add_disp failed!");
         // Potential cleanup
         // if (panel_handle) esp_lcd_panel_del(panel_handle);
         // if (io_handle) esp_lcd_panel_io_del(io_handle);
+        lvgl_port_unlock();
         return ESP_FAIL;
     }
     lvgl_display_port_added = true;
+    if (GLOBAL_STATE->DISPLAY_CONFIG.display == SSD1306 ||
+        GLOBAL_STATE->DISPLAY_CONFIG.display == SSD1309) {
+        panel_draw_bitmap = panel_handle->draw_bitmap;
+        panel_handle->draw_bitmap = display_draw_bitmap;
+    }
+    lvgl_port_unlock();
 
     if (esp_lcd_panel_init_err == ESP_OK) {
         if (lvgl_port_lock(0)) {
@@ -270,6 +333,7 @@ esp_err_t display_deinit_for_upgrade(void)
 
     if (lvgl_port_active && lvgl_display_handle && lvgl_display_port_added) {
         if (display_lvgl_lock_for_upgrade()) {
+            display_retry_detach();
             lvgl_port_remove_disp(lvgl_display_handle);
             lvgl_display_handle = NULL;
             lvgl_display_port_added = false;

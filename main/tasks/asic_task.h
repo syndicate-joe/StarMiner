@@ -12,6 +12,7 @@ typedef struct
     bm_job **active_jobs;
     //semaphone
     SemaphoreHandle_t semaphore;
+    volatile bool result_task_running;
 } AsicTaskModule;
 
 void ASIC_task(void *pvParameters);

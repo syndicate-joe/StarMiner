@@ -799,6 +799,7 @@ esp_err_t TPS546_init(TPS546_CONFIG config, bool apply_ovf_fix)
     uint8_t read_mfr_revision[4];
     int temp;
     uint8_t voutmode;
+    uint8_t initial_on_off_config = 0;
 
     tps546_config = config;
 
@@ -836,16 +837,22 @@ esp_err_t TPS546_init(TPS546_CONFIG config, bool apply_ovf_fix)
     }
 
     ESP_LOGI(TAG, "Selected TPS546 power profile: %s", power_profile->name);
+    if (smb_read_byte(PMBUS_ON_OFF_CONFIG, &initial_on_off_config) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to read initial ON_OFF_CONFIG");
+        return ESP_FAIL;
+    }
+    ESP_LOGI(TAG, "Initial ON_OFF_CONFIG: 0x%02X", initial_on_off_config);
+
+    /* Make OPERATION_OFF authoritative before checking that conversion is off. */
+    if (smb_write_byte(PMBUS_ON_OFF_CONFIG, TPS546_INIT_ON_OFF_CONFIG) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to write ON_OFF_CONFIG=0x%02X", TPS546_INIT_ON_OFF_CONFIG);
+        return ESP_FAIL;
+    }
     if (TPS546_ensure_output_off() != ESP_OK) {
         ESP_LOGE(TAG, "TPS546 output shutdown failed before configuration");
         return ESP_FAIL;
     }
     TPS546_log_debug_snapshot(TPS546_SNAPSHOT_POR_CONFIG_BEFORE_WRITE, NAN, NULL);
-
-    /* Make sure power is turned off until commanded */
-    u8_value = (ON_OFF_CONFIG_DELAY | ON_OFF_CONFIG_POLARITY | ON_OFF_CONFIG_CP | ON_OFF_CONFIG_CMD | ON_OFF_CONFIG_PU);
-    ESP_LOGI(TAG, "Power config-ON_OFF_CONFIG: %02X", u8_value);
-    smb_write_byte(PMBUS_ON_OFF_CONFIG, u8_value);
 
     /* Read version number and see if it matches */
     TPS546_read_mfr_info(read_mfr_revision);
@@ -863,6 +870,19 @@ esp_err_t TPS546_init(TPS546_CONFIG config, bool apply_ovf_fix)
     }
     if (!apply_ovf_fix) {
         ESP_LOGI(TAG, "[TPS_COMP_EXPERIMENT] OVF fix skipped for this hardware");
+    }
+    if (initial_on_off_config != TPS546_INIT_ON_OFF_CONFIG) {
+        ESP_LOGW(TAG,
+                 "Persisting ON_OFF_CONFIG migration 0x%02X -> 0x%02X; do not remove power",
+                 initial_on_off_config,
+                 TPS546_INIT_ON_OFF_CONFIG);
+        if (smb_write_addr(PMBUS_STORE_USER_ALL) != ESP_OK) {
+            ESP_LOGE(TAG, "STORE_USER_ALL command failed");
+            return ESP_FAIL;
+        }
+        /* TI requires at least 100 ms with no PMBus traffic while User Store is programmed. */
+        vTaskDelay(pdMS_TO_TICKS(500));
+        ESP_LOGW(TAG, "TPS546 NVM store completed");
     }
     TPS546_log_debug_snapshot(TPS546_SNAPSHOT_CONFIG_AFTER_WRITE, NAN, NULL);
     //}
@@ -1146,14 +1166,13 @@ void TPS546_set_frequency(int newfreq)
     //ESP_LOGI(TAG, "Converted value: %d", freq);
 }
 
-int TPS546_get_temperature(void)
+float TPS546_get_temperature(void)
 {
     uint16_t value = 0;
-    int temp;
-
-    smb_read_word(PMBUS_READ_TEMPERATURE_1, &value);
-    temp = slinear11_2_int(value);
-    return temp;
+    if (smb_read_word(PMBUS_READ_TEMPERATURE_1, &value) != ESP_OK) {
+        return NAN;
+    }
+    return slinear11_2_int(value);
 }
 
 float TPS546_get_vin(void)
@@ -1174,30 +1193,39 @@ float TPS546_get_vin(void)
     }    
 }
 
+esp_err_t TPS546_read_iout(float *amps)
+{
+    if (!amps) return ESP_ERR_INVALID_ARG;
+    uint16_t raw;
+    // The default PHASE (0xFF) selects all phases.
+    esp_err_t err = smb_write_byte(PMBUS_PHASE, TPS546_INIT_PHASE);
+    if (err != ESP_OK) return err;
+    err = smb_read_word(PMBUS_READ_IOUT, &raw);
+    if (err != ESP_OK) return err;
+    *amps = slinear11_2_float(raw);
+#ifdef DEBUG_TPS546_MEAS
+    ESP_LOGI(TAG, "Got Iout: %2.3f A", *amps);
+#endif
+    return ESP_OK;
+}
+
 float TPS546_get_iout(void)
 {
-    uint16_t u16_value = 0;
-    float iout;
-
-    //set the phase register to 0xFF to read all phases
-    smb_write_byte(PMBUS_PHASE, 0xFF);
-
-    /* Get current output (SLINEAR11) */
-    if (smb_read_word(PMBUS_READ_IOUT, &u16_value) != ESP_OK) {
+    float amps = 0;
+    if (TPS546_read_iout(&amps) != ESP_OK) {
         ESP_LOGE(TAG, "Could not read Iout");
-        return 0;
-    } else {
-        iout = slinear11_2_float(u16_value);
-
-    #ifdef DEBUG_TPS546_MEAS
-        ESP_LOGI(TAG, "Got Iout: %2.3f A", iout);
-    #endif
-
-    //set the phase register back to the default
-    smb_write_byte(PMBUS_PHASE, TPS546_INIT_PHASE);
-
-        return iout;
     }
+    return amps;
+}
+
+float TPS546_get_vout_min(void)
+{
+    return tps546_config.TPS546_INIT_VOUT_MIN;
+}
+
+float TPS546_get_vout_max(void)
+{
+    return tps546_config.TPS546_INIT_VOUT_MAX;
 }
 
 float TPS546_get_vout(void)
@@ -1577,6 +1605,18 @@ static esp_err_t TPS546_parse_status(const tps546_status_snapshot_t *snapshot) {
  * send a 0 to turn off the output
  * @param volts The desired output voltage
 **/
+// Tuning must distinguish adjacent 5mV requests by their programmed PMBus code.
+bool TPS546_verify_vout_command(float volts)
+{
+    uint8_t mode;
+    uint16_t command;
+    if (smb_read_byte(PMBUS_VOUT_MODE, &mode) != ESP_OK ||
+        smb_read_word(PMBUS_VOUT_COMMAND, &command) != ESP_OK) return false;
+    float quantum = TPS546_ulinear16_with_mode(1, mode);
+    if (!isfinite(volts) || volts <= 0 || quantum > 0.005f || volts / quantum > UINT16_MAX) return false;
+    return command == (uint16_t)(volts / quantum);
+}
+
 esp_err_t TPS546_set_vout(float volts) {
     uint16_t value;
     uint8_t value8;

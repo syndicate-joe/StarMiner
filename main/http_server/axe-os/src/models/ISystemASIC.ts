@@ -7,4 +7,5 @@ export interface ISystemASIC {
   frequencyOptions: number[];
   defaultVoltage: number;
   voltageOptions: number[];
+  voltageTuningLimits?: { minMv: number; maxMv: number };
 }

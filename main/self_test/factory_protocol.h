@@ -65,6 +65,8 @@ typedef enum {
     ERR_ASIC_TEMP = 504,
     ERR_ASIC_HASHRATE = 505,
     ERR_ASIC_PROCESS_RESULT = 506,
+    ERR_ASIC_TEMP_HIGH = 507,
+    ERR_ASIC_LEAKAGE = 508,
 
     ERR_FAN_RPM_ZERO = 600,
     ERR_FAN_RPM_RANGE = 601,
@@ -89,6 +91,10 @@ typedef struct {
 /* ================= 协议接口 ================= */
 
 void factory_protocol_init(void *pvParameters);
+void factory_protocol_disable_logs(void);
+void factory_protocol_enable_logs(void);
+bool factory_protocol_gate_open(void);
+bool factory_protocol_tests_passed(void);
 
 /* 测试项管理 */
 void factory_test_update(factory_test_item_t item, factory_test_progress_t progress, int16_t code, double value);

@@ -1,7 +1,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <math.h>
 
+#include "voltage_tuning_config.h"
 #include "cJSON.h"
 
 #include "esp_log.h"
@@ -12,11 +14,13 @@
 #include "self_test/factory_protocol.h"
 #include "self_test/self_test.h"
 #include "factory/factory_command_control.h"
+#include "factory/factory_config_update.h"
 #include "factory/factory_command_query.h"
 #include "factory/factory_command_utils.h"
 #include "factory/factory_self_test_support.h"
 #include "factory/factory_session.h"
 #include "factory/factory_settings.h"
+#include "factory/aging_temperature_history.h"
 #include "sn_efuse.h"
 #include "thermal.h"
 #include "vcore.h"
@@ -34,43 +38,6 @@ typedef struct {
     uint8_t duty_points[FACTORY_FAN_CALIBRATION_POINT_COUNT];
 } factory_fan_calibration_task_args_t;
 
-static void factory_set_fan_detail_from_points(const factory_fan_calibration_point_t *points, size_t point_count, int err_index)
-{
-    char detail[FACTORY_TEST_DETAIL_JSON_LEN];
-    size_t offset = 0;
-
-    if (points == NULL || point_count == 0) {
-        factory_session_clear_detail(TEST_FAN);
-        return;
-    }
-
-    offset += snprintf(detail + offset, sizeof(detail) - offset, "{\"rpm\":[");
-    for (size_t i = 0; i < point_count && offset < sizeof(detail); i++) {
-        offset += snprintf(detail + offset,
-                           sizeof(detail) - offset,
-                           "%s%u",
-                           i == 0 ? "" : ",",
-                           points[i].avg_rpm);
-    }
-    snprintf(detail + offset, sizeof(detail) - offset, "],\"err_i\":%d}", err_index);
-    factory_session_set_detail(TEST_FAN, detail);
-}
-
-static int factory_find_first_invalid_fan_point(const factory_fan_calibration_point_t *points, size_t point_count)
-{
-    if (points == NULL) {
-        return -1;
-    }
-
-    for (size_t i = 0; i < point_count; i++) {
-        if (points[i].valid_samples == 0) {
-            return (int)i;
-        }
-    }
-
-    return -1;
-}
-
 static bool factory_is_sn_input_button_pressed(void)
 {
     gpio_config_t io_conf = {
@@ -82,6 +49,320 @@ static bool factory_is_sn_input_button_pressed(void)
     };
     gpio_config(&io_conf);
     return gpio_get_level(CONFIG_GPIO_BUTTON_BOOT) == 0;
+}
+
+static bool factory_json_number_in_range(cJSON *item, double min, double max)
+{
+    return item == NULL || (cJSON_IsNumber(item) && isfinite(item->valuedouble) &&
+                            item->valuedouble >= min && item->valuedouble <= max);
+}
+
+static bool factory_json_integer_in_range(cJSON *item, double min, double max)
+{
+    return factory_json_number_in_range(item, min, max) &&
+           (item == NULL || trunc(item->valuedouble) == item->valuedouble);
+}
+
+typedef enum {
+    FACTORY_CONFIG_FIELD_ABSENT,
+    FACTORY_CONFIG_FIELD_VALID,
+    FACTORY_CONFIG_FIELD_INVALID,
+} factory_config_field_state_t;
+
+static factory_config_field_state_t factory_parse_config_number(cJSON *param,
+                                                                 const char *name,
+                                                                 double min,
+                                                                 double max,
+                                                                 bool integer,
+                                                                 double *value)
+{
+    cJSON *item = cJSON_GetObjectItem(param, name);
+    if (item == NULL) {
+        return FACTORY_CONFIG_FIELD_ABSENT;
+    }
+
+    bool valid = integer ? factory_json_integer_in_range(item, min, max)
+                         : factory_json_number_in_range(item, min, max);
+    if (!valid) {
+        ESP_LOGW(TAG, "Ignoring invalid config field: %s", name);
+        return FACTORY_CONFIG_FIELD_INVALID;
+    }
+
+    *value = item->valuedouble;
+    return FACTORY_CONFIG_FIELD_VALID;
+}
+
+static size_t factory_update_pid_config(cJSON *param)
+{
+    size_t accepted = 0;
+    double value = 0.0;
+    cJSON *item = cJSON_GetObjectItem(param, "pid_autofanspeed");
+
+    if (item != NULL) {
+        if (cJSON_IsBool(item)) {
+            nvs_config_set_bool(NVS_CONFIG_AUTO_FAN_SPEED, cJSON_IsTrue(item));
+            accepted++;
+        } else {
+            ESP_LOGW(TAG, "Ignoring invalid config field: pid_autofanspeed");
+        }
+    }
+
+    if (factory_parse_config_number(param, "pid_temptarget", 35, 66, true, &value) ==
+        FACTORY_CONFIG_FIELD_VALID) {
+        nvs_config_set_u16(NVS_CONFIG_TEMP_TARGET, (uint16_t)value);
+        accepted++;
+    }
+    if (factory_parse_config_number(param, "pid_manualFanSpeed", 0, 100, true, &value) ==
+        FACTORY_CONFIG_FIELD_VALID) {
+        nvs_config_set_u16(NVS_CONFIG_MANUAL_FAN_SPEED, (uint16_t)value);
+        accepted++;
+    }
+
+    return accepted;
+}
+
+static size_t factory_update_float_pair(cJSON *param,
+                                        const char *min_name,
+                                        NvsConfigKey min_key,
+                                        double field_min,
+                                        double field_max,
+                                        const char *max_name,
+                                        NvsConfigKey max_key,
+                                        bool allow_equal)
+{
+    double min_value = nvs_config_get_float(min_key);
+    double max_value = nvs_config_get_float(max_key);
+    double parsed_min = 0.0;
+    double parsed_max = 0.0;
+    factory_config_field_state_t min_state =
+        factory_parse_config_number(param, min_name, field_min, field_max, false, &parsed_min);
+    factory_config_field_state_t max_state =
+        factory_parse_config_number(param, max_name, field_min, field_max, false, &parsed_max);
+
+    if (min_state == FACTORY_CONFIG_FIELD_VALID) {
+        min_value = parsed_min;
+    }
+    if (max_state == FACTORY_CONFIG_FIELD_VALID) {
+        max_value = parsed_max;
+    }
+
+    bool pair_valid = allow_equal ? max_value >= min_value : max_value > min_value;
+    if (!pair_valid) {
+        if (min_state == FACTORY_CONFIG_FIELD_VALID || max_state == FACTORY_CONFIG_FIELD_VALID) {
+            ESP_LOGW(TAG,
+                     "Ignoring invalid config range: %s=%.2f %s=%.2f",
+                     min_name,
+                     min_value,
+                     max_name,
+                     max_value);
+        }
+        return 0;
+    }
+
+    size_t accepted = 0;
+    if (min_state == FACTORY_CONFIG_FIELD_VALID) {
+        nvs_config_set_float(min_key, (float)min_value);
+        accepted++;
+    }
+    if (max_state == FACTORY_CONFIG_FIELD_VALID) {
+        nvs_config_set_float(max_key, (float)max_value);
+        accepted++;
+    }
+    return accepted;
+}
+
+static size_t factory_update_u16_pair(cJSON *param,
+                                      const char *min_name,
+                                      NvsConfigKey min_key,
+                                      const char *max_name,
+                                      NvsConfigKey max_key)
+{
+    uint16_t min_value = nvs_config_get_u16(min_key);
+    uint16_t max_value = nvs_config_get_u16(max_key);
+    double parsed_min = 0.0;
+    double parsed_max = 0.0;
+    factory_config_field_state_t min_state =
+        factory_parse_config_number(param, min_name, 0, UINT16_MAX, true, &parsed_min);
+    factory_config_field_state_t max_state =
+        factory_parse_config_number(param, max_name, 0, UINT16_MAX, true, &parsed_max);
+
+    if (min_state == FACTORY_CONFIG_FIELD_VALID) {
+        min_value = (uint16_t)parsed_min;
+    }
+    if (max_state == FACTORY_CONFIG_FIELD_VALID) {
+        max_value = (uint16_t)parsed_max;
+    }
+
+    if (max_value < min_value) {
+        if (min_state == FACTORY_CONFIG_FIELD_VALID || max_state == FACTORY_CONFIG_FIELD_VALID) {
+            ESP_LOGW(TAG,
+                     "Ignoring invalid config range: %s=%u %s=%u",
+                     min_name,
+                     (unsigned)min_value,
+                     max_name,
+                     (unsigned)max_value);
+        }
+        return 0;
+    }
+
+    size_t accepted = 0;
+    if (min_state == FACTORY_CONFIG_FIELD_VALID) {
+        nvs_config_set_u16(min_key, min_value);
+        accepted++;
+    }
+    if (max_state == FACTORY_CONFIG_FIELD_VALID) {
+        nvs_config_set_u16(max_key, max_value);
+        accepted++;
+    }
+    return accepted;
+}
+
+static void factory_cmd_config_ft2_set(uint32_t tick, const char *cmd, cJSON *root)
+{
+    cJSON *param = cJSON_GetObjectItem(root, "param");
+
+    if (!cJSON_IsObject(param)) {
+        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
+        return;
+    }
+
+    size_t accepted = factory_apply_ft2_config_json(param, NULL, NULL);
+
+    ESP_LOGI(TAG, "FT2 config accepted fields=%u", (unsigned)accepted);
+    vTaskDelay(20 / portTICK_PERIOD_MS);
+
+    factory_send_cmd_response(tick, cmd, true, ERR_OK, NULL);
+}
+
+static void factory_cmd_config_ft_set(uint32_t tick, const char *cmd, cJSON *root)
+{
+    cJSON *param = cJSON_GetObjectItem(root, "param");
+    cJSON *item;
+    double value = 0.0;
+    size_t accepted = 0;
+
+    if (!cJSON_IsObject(param)) {
+        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
+        return;
+    }
+
+#define FT_SET_FLOAT(name, key, min_value, max_value) do { \
+        factory_config_field_state_t field_state = \
+            factory_parse_config_number(param, (name), (min_value), (max_value), false, &value); \
+        if (field_state == FACTORY_CONFIG_FIELD_VALID) { \
+            nvs_config_set_float((key), (float)value); \
+            accepted++; \
+        } \
+    } while (0)
+
+#define FT_SET_U16(name, key, min_value, max_value) do { \
+        factory_config_field_state_t field_state = \
+            factory_parse_config_number(param, (name), (min_value), (max_value), true, &value); \
+        if (field_state == FACTORY_CONFIG_FIELD_VALID) { \
+            nvs_config_set_u16((key), (uint16_t)value); \
+            accepted++; \
+        } \
+    } while (0)
+
+    FT_SET_U16("time", NVS_CONFIG_FACTORY_FINAL_TEST_TIME_MIN, 1, UINT16_MAX);
+    FT_SET_U16("vtEvalSec", NVS_CONFIG_FACTORY_FINAL_TEST_VOLTAGE_TUNING_EVAL_S,
+               VOLTAGE_TUNING_EVAL_AGING_MIN_S, VOLTAGE_TUNING_EVAL_MAX_S);
+    FT_SET_U16("startup_cooling_s", NVS_CONFIG_FACTORY_FINAL_TEST_STARTUP_COOLING_S,
+               FACTORY_AGING_STARTUP_COOLING_MIN_S, FACTORY_AGING_STARTUP_COOLING_MAX_S);
+    FT_SET_U16("startup_cooling_mode", NVS_CONFIG_FACTORY_FINAL_TEST_STARTUP_COOLING_MODE,
+               FACTORY_AGING_STARTUP_COOLING_TIME_ONLY, FACTORY_AGING_STARTUP_COOLING_TIME_TEMP);
+    FT_SET_FLOAT("startup_cooling_temp_c", NVS_CONFIG_FACTORY_FINAL_TEST_STARTUP_COOLING_TEMP,
+                 FACTORY_AGING_STARTUP_COOLING_TEMP_MIN_C, FACTORY_AGING_STARTUP_COOLING_TEMP_MAX_C);
+    FT_SET_U16("errorPercentage_delay", NVS_CONFIG_FACTORY_FINAL_TEST_ERROR_PERCENTAGE_DELAY,
+               FACTORY_FINAL_TEST_ERROR_PERCENTAGE_DELAY_MIN_S, UINT16_MAX);
+    FT_SET_U16("error_percentage_target_err_count",
+               NVS_CONFIG_FACTORY_FINAL_TEST_ERROR_PERCENTAGE_TARGET_ERR_COUNT,
+               1,
+               UINT16_MAX);
+    FT_SET_FLOAT("error_percentage_hashrate_min",
+                 NVS_CONFIG_FACTORY_FINAL_TEST_ERROR_PERCENTAGE_HASHRATE_MIN,
+                 0,
+                 100000);
+    FT_SET_U16("power_target_err_count", NVS_CONFIG_FACTORY_FINAL_TEST_POWER_TARGET_ERR_COUNT,
+               1, UINT16_MAX);
+    FT_SET_U16("fan_target_err_count", NVS_CONFIG_FACTORY_FINAL_TEST_FAN_TARGET_ERR_COUNT,
+               1, UINT16_MAX);
+    FT_SET_U16("pool_detect_timeout", NVS_CONFIG_FACTORY_FINAL_TEST_POOL_DETECT_TIMEOUT,
+               1, UINT16_MAX);
+    FT_SET_U16("wifi_disconnect_timeout", NVS_CONFIG_FACTORY_FINAL_TEST_WIFI_DISCONNECT_TIMEOUT,
+               1, UINT16_MAX);
+    FT_SET_U16("target_temp", NVS_CONFIG_FACTORY_FINAL_TEST_TARGET_TEMP, 0, 80);
+    FT_SET_U16("temp_target_err_count", NVS_CONFIG_FACTORY_FINAL_TEST_TEMP_TARGET_ERR_COUNT,
+               5, UINT16_MAX);
+    FT_SET_U16("temp_history_interval_s", NVS_CONFIG_FACTORY_FINAL_TEST_TEMP_HISTORY_INTERVAL,
+               AGING_TEMP_HISTORY_INTERVAL_MIN_S, AGING_TEMP_HISTORY_INTERVAL_MAX_S);
+
+    VoltageTuningConfig tuning;
+    accepted += voltage_tuning_config_apply_aging(factory_session_get_global_state(), VT_CONFIG_FT, param,
+                                                  &tuning, NULL, NULL);
+
+    item = cJSON_GetObjectItem(param, "temp_history_enabled");
+    if (item != NULL && cJSON_IsBool(item)) {
+        nvs_config_set_bool(NVS_CONFIG_FACTORY_FINAL_TEST_TEMP_HISTORY_ENABLED, cJSON_IsTrue(item));
+        accepted++;
+    }
+
+#undef FT_SET_U16
+#undef FT_SET_FLOAT
+
+    accepted += factory_update_float_pair(param,
+                                           "power_min",
+                                           NVS_CONFIG_FACTORY_FINAL_TEST_POWER_MIN,
+                                           0,
+                                           1000,
+                                           "power_max",
+                                           NVS_CONFIG_FACTORY_FINAL_TEST_POWER_MAX,
+                                           false);
+    accepted += factory_update_float_pair(param,
+                                           "ghs_min",
+                                           NVS_CONFIG_FACTORY_FINAL_TEST_GHS_MIN,
+                                           0,
+                                           100000,
+                                           "ghs_max",
+                                           NVS_CONFIG_FACTORY_FINAL_TEST_GHS_MAX,
+                                           false);
+    accepted += factory_update_float_pair(param,
+                                           "errorPercentage_min",
+                                           NVS_CONFIG_FACTORY_FINAL_TEST_ERROR_PERCENTAGE_MIN,
+                                           0,
+                                           1000,
+                                           "errorPercentage_max",
+                                           NVS_CONFIG_FACTORY_FINAL_TEST_ERROR_PERCENTAGE_MAX,
+                                           true);
+    accepted += factory_update_u16_pair(param,
+                                        "fan_rpm_min",
+                                        NVS_CONFIG_FACTORY_FINAL_TEST_FAN_RPM_MIN,
+                                        "fan_rpm_max",
+                                        NVS_CONFIG_FACTORY_FINAL_TEST_FAN_RPM_MAX);
+    accepted += factory_update_pid_config(param);
+
+    item = cJSON_GetObjectItem(param, "is_auto_clear");
+    if (item != NULL) {
+        if (cJSON_IsBool(item)) {
+            nvs_config_set_bool(NVS_CONFIG_FACTORY_FINAL_TEST_AUTO_CLEAR, cJSON_IsTrue(item));
+            accepted++;
+        } else {
+            ESP_LOGW(TAG, "Ignoring invalid FT field: is_auto_clear");
+        }
+    }
+
+    item = cJSON_GetObjectItem(param, "clear");
+    if (cJSON_IsTrue(item)) {
+        if (factory_settings_clear_aging_result(false) != ESP_OK) {
+            factory_send_cmd_response(tick, cmd, false, ERR_INVALID_STATE, NULL);
+            return;
+        }
+        accepted++;
+    }
+
+    ESP_LOGI(TAG, "FT config accepted fields=%u", (unsigned)accepted);
+    vTaskDelay(20 / portTICK_PERIOD_MS);
+    factory_send_cmd_response(tick, cmd, true, ERR_OK, NULL);
 }
 
 static bool factory_parse_fan_duty_points(cJSON *param, uint8_t *out_duty_points, size_t duty_point_capacity, size_t *out_count)
@@ -139,7 +420,6 @@ static void factory_fan_calibration_point_callback(size_t index,
 {
     factory_fan_calibration_task_args_t *task_args = (factory_fan_calibration_task_args_t *)user_ctx;
     char message[128];
-    double value;
 
     if (point == NULL) {
         return;
@@ -148,7 +428,6 @@ static void factory_fan_calibration_point_callback(size_t index,
     factory_session_update_fan_calibration_point(index, total, point);
 
     if (index + 1 < total && task_args != NULL) {
-        value = task_args->duty_points[index + 1];
         snprintf(message,
                  sizeof(message),
                  "FAN CAL %u%% (%d/%d)",
@@ -156,13 +435,11 @@ static void factory_fan_calibration_point_callback(size_t index,
                  (int)(index + 2),
                  (int)total);
     } else {
-        value = point->avg_rpm;
         snprintf(message,
                  sizeof(message),
                  "FAN CAL DONE %uRPM",
                  point->avg_rpm);
     }
-    factory_session_set_result(TEST_FAN, TEST_PROGRESS_START, TEST_NODE, value);
     factory_session_set_screen_message(message);
 }
 
@@ -173,7 +450,6 @@ static void factory_fan_calibration_task(void *arg)
     factory_fan_calibration_point_t measured_points[FACTORY_FAN_CALIBRATION_POINT_COUNT] = {0};
     bool all_points_valid = false;
     esp_err_t ret;
-    uint16_t last_avg_rpm = 0;
 
     if (task_args == NULL || global_state == NULL) {
         if (task_args != NULL) {
@@ -185,7 +461,6 @@ static void factory_fan_calibration_task(void *arg)
     }
 
     if (task_args->duty_point_count > 0) {
-        factory_test_update(TEST_FAN, TEST_PROGRESS_START, TEST_NODE, task_args->duty_points[0]);
         char message[128];
         snprintf(message,
                  sizeof(message),
@@ -206,21 +481,14 @@ static void factory_fan_calibration_task(void *arg)
                                               &all_points_valid,
                                               factory_fan_calibration_point_callback,
                                               task_args);
-    if (task_args->duty_point_count > 0) {
-        last_avg_rpm = measured_points[task_args->duty_point_count - 1].avg_rpm;
-    }
-    if (ret != ESP_OK || !all_points_valid) {
-        factory_session_finish_fan_calibration_result(false, ERR_FAN_CURVE_RANGE, false);
-        factory_set_fan_detail_from_points(measured_points,
-                                           task_args->duty_point_count,
-                                           factory_find_first_invalid_fan_point(measured_points, task_args->duty_point_count));
-        factory_test_update(TEST_FAN, TEST_PROGRESS_FAILED, ERR_FAN_CURVE_RANGE, last_avg_rpm);
+    if (ret != ESP_OK) {
+        factory_session_finish_fan_calibration_result(false, ERR_FAIL, false);
         factory_session_set_screen_message("FAN CAL FAILED");
     } else {
+        /* PASS means acquisition completed. Zero-RPM points remain invalid data,
+         * and must not change the separate production FAN test result. */
         factory_session_finish_fan_calibration_result(true, ERR_OK, all_points_valid);
-        factory_set_fan_detail_from_points(measured_points, task_args->duty_point_count, -1);
-        factory_test_update(TEST_FAN, TEST_PROGRESS_PASS, TEST_OK, last_avg_rpm);
-        factory_session_set_screen_message(all_points_valid ? "FAN CAL PASS" : "FAN CAL PARTIAL");
+        factory_session_set_screen_message("FAN CAL DONE");
     }
 
     free(task_args);
@@ -267,6 +535,11 @@ static void factory_cmd_fan_calibrate(uint32_t tick, const char *cmd, cJSON *roo
     task_args->duty_point_count = duty_point_count;
     memcpy(task_args->duty_points, duty_points, duty_point_count);
 
+    factory_session_reset_fan_calibration_result(sample_cfg.initial_settle_delay_ms,
+                                                 sample_cfg.settle_delay_ms,
+                                                 sample_cfg.sample_interval_ms,
+                                                 sample_cfg.sample_count,
+                                                 duty_point_count);
     if (xTaskCreate(factory_fan_calibration_task,
                     "factory_fan_cal",
                     4096,
@@ -280,11 +553,6 @@ static void factory_cmd_fan_calibrate(uint32_t tick, const char *cmd, cJSON *roo
     }
 
     factory_set_fan_sample_config(&sample_cfg);
-    factory_session_reset_fan_calibration_result(sample_cfg.initial_settle_delay_ms,
-                                                 sample_cfg.settle_delay_ms,
-                                                 sample_cfg.sample_interval_ms,
-                                                 sample_cfg.sample_count,
-                                                 duty_point_count);
 
     factory_send_cmd_response(tick, cmd, true, ERR_OK, NULL);
 }
@@ -344,18 +612,17 @@ static void factory_cmd_power(uint32_t tick, const char *cmd, cJSON *root)
         return;
     }
 
-    cJSON *voltage = cJSON_GetObjectItem(param, "voltage");
-    if (voltage && cJSON_IsNumber(voltage)) {
-        FinalTestConfig final_cfg;
-        memset(&final_cfg, 0, sizeof(final_cfg));
-        factory_settings_load_final(&final_cfg);
-        final_cfg.voltage_mv = (uint16_t)voltage->valueint;
-        factory_settings_save_final(&final_cfg);
-        vTaskDelay(20 / portTICK_PERIOD_MS);
-        if (VCORE_set_voltage(global_state, final_cfg.voltage_mv / 1000.0f) != ESP_OK) {
-            factory_send_cmd_response(tick, cmd, false, ERR_FAIL, NULL);
-            return;
-        }
+    double voltage_mv = 0.0;
+    if (factory_parse_config_number(param, "voltage", 0, FACTORY_TEST_CORE_VOLTAGE_MAX_MV, true, &voltage_mv) !=
+        FACTORY_CONFIG_FIELD_VALID) {
+        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
+        return;
+    }
+
+    if ((voltage_mv == 0 && !global_state->DEVICE_CONFIG.TPS546) ||
+        VCORE_set_voltage(global_state, voltage_mv / 1000.0f) != ESP_OK) {
+        factory_send_cmd_response(tick, cmd, false, ERR_FAIL, NULL);
+        return;
     }
 
     factory_send_cmd_response(tick, cmd, true, ERR_OK, NULL);
@@ -365,7 +632,7 @@ static void factory_cmd_config_set(uint32_t tick, const char *cmd, cJSON *root)
 {
     cJSON *param = cJSON_GetObjectItem(root, "param");
     FactoryPtConfig pt_cfg;
-    FinalTestConfig final_cfg;
+    FactoryPtConfig original_pt_cfg;
     uint16_t effective_target_curve[FACTORY_FAN_CURVE_POINT_COUNT] = {0};
     uint16_t effective_min_curve[FACTORY_FAN_CURVE_POINT_COUNT] = {0};
     uint16_t effective_max_curve[FACTORY_FAN_CURVE_POINT_COUNT] = {0};
@@ -374,38 +641,131 @@ static void factory_cmd_config_set(uint32_t tick, const char *cmd, cJSON *root)
     size_t parsed_duty_point_count = 0;
     char parsed_duty_csv[FACTORY_SETTINGS_FAN_CURVE_CSV_MAX_LEN] = {0};
     FactoryFanSampleConfig fan_sample_cfg;
+    FactoryFanSampleConfig original_fan_sample_cfg;
+    double value = 0.0;
+    size_t accepted = 0;
+    bool fan_group_changed = false;
 
     if (!cJSON_IsObject(param)) {
         factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
         return;
     }
 
-    memset(&pt_cfg, 0, sizeof(pt_cfg));
-    memset(&final_cfg, 0, sizeof(final_cfg));
-    factory_settings_load_pt(&pt_cfg);
-    factory_settings_load_final(&final_cfg);
+    cJSON *pt_start_action = cJSON_GetObjectItem(param, "start_flag");
+    cJSON *pt_restart_action = cJSON_GetObjectItem(param, "restart_auto_flag");
+    bool requests_pt_action =
+        (cJSON_IsNumber(pt_start_action) && pt_start_action->valueint != 0) ||
+        (cJSON_IsNumber(pt_restart_action) && pt_restart_action->valueint != 0);
+    if (requests_pt_action && factory_session_get_active_mode() != FACTORY_TEST_MODE_PT) {
+        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_STATE, NULL);
+        return;
+    }
+
+    if (factory_settings_load_pt(&pt_cfg) != ESP_OK) {
+        factory_send_cmd_response(tick, cmd, false, ERR_FAIL, NULL);
+        return;
+    }
+    original_pt_cfg = pt_cfg;
+    unsigned check_fields = 0;
+    if (cJSON_GetObjectItem(param, "leakage_voltage_mv")) check_fields |= PT_CHECK_RESET_MV;
+    if (cJSON_GetObjectItem(param, "leakage_min_ma")) check_fields |= PT_CHECK_RESET_MIN;
+    if (cJSON_GetObjectItem(param, "leakage_max_ma")) check_fields |= PT_CHECK_RESET_MAX;
+    if (cJSON_GetObjectItem(param, "leakage_settle_ms")) check_fields |= PT_CHECK_RESET_SETTLE;
+    double leakage_voltage = pt_cfg.leakage_voltage_mv;
+    double leakage_min = pt_cfg.leakage_min_ma;
+    double leakage_max = pt_cfg.leakage_max_ma;
+    double leakage_settle_ms = pt_cfg.leakage_settle_ms;
+    if (factory_parse_config_number(param, "leakage_voltage_mv", 1, FACTORY_PT_LEAKAGE_MAX_VOLTAGE_MV,
+                                    true, &leakage_voltage) == FACTORY_CONFIG_FIELD_INVALID ||
+        factory_parse_config_number(param, "leakage_min_ma", INT32_MIN, INT32_MAX,
+                                    true, &leakage_min) == FACTORY_CONFIG_FIELD_INVALID ||
+        factory_parse_config_number(param, "leakage_max_ma", INT32_MIN, INT32_MAX,
+                                    true, &leakage_max) == FACTORY_CONFIG_FIELD_INVALID ||
+        factory_parse_config_number(param, "leakage_settle_ms", FACTORY_PT_LEAKAGE_MIN_SETTLE_MS, UINT16_MAX,
+                                    true, &leakage_settle_ms) == FACTORY_CONFIG_FIELD_INVALID ||
+        leakage_min > leakage_max) {
+        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
+        return;
+    }
+    pt_cfg.leakage_voltage_mv = (uint16_t)leakage_voltage;
+    pt_cfg.leakage_min_ma = (int32_t)leakage_min;
+    pt_cfg.leakage_max_ma = (int32_t)leakage_max;
+    pt_cfg.leakage_settle_ms = (uint16_t)leakage_settle_ms;
+
+    factory_config_field_state_t hashrate_percent_state =
+        factory_parse_config_number(param, "hashrate_min_percent",
+                                    FACTORY_PT_HASHRATE_PERCENT_MIN, FACTORY_PT_HASHRATE_PERCENT_MAX,
+                                    true, &value);
+    if (hashrate_percent_state == FACTORY_CONFIG_FIELD_INVALID) {
+        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
+        return;
+    }
+    if (hashrate_percent_state == FACTORY_CONFIG_FIELD_VALID) {
+        check_fields |= PT_CHECK_HASHRATE_MIN;
+        pt_cfg.hashrate_min_percent = (uint16_t)value;
+        accepted++;
+    }
+
     factory_get_fan_sample_config(&fan_sample_cfg);
+    original_fan_sample_cfg = fan_sample_cfg;
     if (!factory_apply_fan_sample_config_json(param, &fan_sample_cfg)) {
-        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-        return;
+        ESP_LOGW(TAG, "Ignoring invalid PT fan sample configuration");
+        fan_sample_cfg = original_fan_sample_cfg;
+    } else if (memcmp(&fan_sample_cfg, &original_fan_sample_cfg, sizeof(fan_sample_cfg)) != 0) {
+        accepted++;
     }
 
-    cJSON *fan_min = cJSON_GetObjectItem(param, "fan_min");
-    if (fan_min != NULL && !cJSON_IsNumber(fan_min)) {
-        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-        return;
-    }
-    if (fan_min && cJSON_IsNumber(fan_min)) {
-        pt_cfg.fan_min_rpm = (uint16_t)fan_min->valueint;
+    factory_config_field_state_t field_state =
+        factory_parse_config_number(param, "freq", 1, UINT16_MAX, false, &value);
+    if (field_state == FACTORY_CONFIG_FIELD_VALID) {
+        pt_cfg.freq_mhz = (float)value;
+        accepted++;
     }
 
-    cJSON *fan_max = cJSON_GetObjectItem(param, "fan_max");
-    if (fan_max != NULL && !cJSON_IsNumber(fan_max)) {
-        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-        return;
+    field_state = factory_parse_config_number(param, "voltage", 1, FACTORY_TEST_CORE_VOLTAGE_MAX_MV, true, &value);
+    if (field_state == FACTORY_CONFIG_FIELD_VALID) {
+        pt_cfg.voltage_mv = (uint16_t)value;
+        accepted++;
     }
-    if (fan_max && cJSON_IsNumber(fan_max)) {
-        pt_cfg.fan_max_rpm = (uint16_t)fan_max->valueint;
+
+    field_state = factory_parse_config_number(param, "fan_min", 101, UINT16_MAX, true, &value);
+    if (field_state == FACTORY_CONFIG_FIELD_VALID) {
+        pt_cfg.fan_min_rpm = (uint16_t)value;
+        fan_group_changed = true;
+        accepted++;
+    }
+
+    field_state = factory_parse_config_number(param, "fan_max", 102, UINT16_MAX, true, &value);
+    if (field_state == FACTORY_CONFIG_FIELD_VALID) {
+        pt_cfg.fan_max_rpm = (uint16_t)value;
+        fan_group_changed = true;
+        accepted++;
+    }
+
+    double parsed_power_min = pt_cfg.power_min_w;
+    double parsed_power_max = pt_cfg.power_max_w;
+    factory_config_field_state_t power_min_state =
+        factory_parse_config_number(param, "power_min", 0, UINT16_MAX, true, &parsed_power_min);
+    factory_config_field_state_t power_max_state =
+        factory_parse_config_number(param, "power_max", 0, UINT16_MAX, true, &parsed_power_max);
+    if ((power_min_state == FACTORY_CONFIG_FIELD_VALID || power_max_state == FACTORY_CONFIG_FIELD_VALID) &&
+        parsed_power_max >= parsed_power_min) {
+        if (power_min_state == FACTORY_CONFIG_FIELD_VALID) {
+            pt_cfg.power_min_w = (uint16_t)parsed_power_min;
+            accepted++;
+        }
+        if (power_max_state == FACTORY_CONFIG_FIELD_VALID) {
+            pt_cfg.power_max_w = (uint16_t)parsed_power_max;
+            accepted++;
+        }
+    } else if (power_min_state == FACTORY_CONFIG_FIELD_VALID || power_max_state == FACTORY_CONFIG_FIELD_VALID) {
+        ESP_LOGW(TAG, "Ignoring invalid PT power range: min=%.0f max=%.0f", parsed_power_min, parsed_power_max);
+    }
+
+    field_state = factory_parse_config_number(param, "temp_max", 1, 126, true, &value);
+    if (field_state == FACTORY_CONFIG_FIELD_VALID) {
+        pt_cfg.temp_max_c = (uint16_t)value;
+        accepted++;
     }
 
     cJSON *fan_curve_target_rpm = cJSON_GetObjectItem(param, "fan_curve_target_rpm");
@@ -414,11 +774,12 @@ static void factory_cmd_config_set(uint32_t tick, const char *cmd, cJSON *root)
     cJSON *fan_curve_duty_points = cJSON_GetObjectItem(param, "fan_curve_duty_points");
     cJSON *multi_fan = cJSON_GetObjectItem(param, "multi_fan");
     if (multi_fan != NULL) {
-        if (!cJSON_IsBool(multi_fan)) {
-            factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-            return;
+        if (cJSON_IsBool(multi_fan)) {
+            pt_cfg.multi_fan = cJSON_IsTrue(multi_fan);
+            accepted++;
+        } else {
+            ESP_LOGW(TAG, "Ignoring invalid PT field: multi_fan");
         }
-        pt_cfg.multi_fan = cJSON_IsTrue(multi_fan);
     }
 
     factory_load_fan_curve_for_validation(effective_target_curve, FACTORY_FAN_CURVE_POINT_COUNT);
@@ -427,35 +788,41 @@ static void factory_cmd_config_set(uint32_t tick, const char *cmd, cJSON *root)
     if (fan_curve_target_rpm && cJSON_IsString(fan_curve_target_rpm)) {
         if (!factory_parse_fan_curve_csv(fan_curve_target_rpm->valuestring, parsed_curve, FACTORY_FAN_CURVE_POINT_COUNT) ||
             !factory_validate_fan_curve_monotonic(parsed_curve, FACTORY_FAN_CURVE_POINT_COUNT)) {
-            factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-            return;
+            ESP_LOGW(TAG, "Ignoring invalid PT field: fan_curve_target_rpm");
+        } else {
+            memcpy(effective_target_curve, parsed_curve, sizeof(parsed_curve));
+            snprintf(pt_cfg.fan_curve_csv, sizeof(pt_cfg.fan_curve_csv), "%s", fan_curve_target_rpm->valuestring);
+            fan_group_changed = true;
+            accepted++;
         }
-        memcpy(effective_target_curve, parsed_curve, sizeof(parsed_curve));
     } else if (fan_curve_target_rpm != NULL) {
-        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-        return;
+        ESP_LOGW(TAG, "Ignoring invalid PT field: fan_curve_target_rpm");
     }
 
     if (fan_curve_min_rpm && cJSON_IsString(fan_curve_min_rpm)) {
         if (!factory_parse_fan_curve_csv(fan_curve_min_rpm->valuestring, parsed_curve, FACTORY_FAN_CURVE_POINT_COUNT)) {
-            factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-            return;
+            ESP_LOGW(TAG, "Ignoring invalid PT field: fan_curve_min_rpm");
+        } else {
+            memcpy(effective_min_curve, parsed_curve, sizeof(parsed_curve));
+            snprintf(pt_cfg.fan_curve_min_csv, sizeof(pt_cfg.fan_curve_min_csv), "%s", fan_curve_min_rpm->valuestring);
+            fan_group_changed = true;
+            accepted++;
         }
-        memcpy(effective_min_curve, parsed_curve, sizeof(parsed_curve));
     } else if (fan_curve_min_rpm != NULL) {
-        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-        return;
+        ESP_LOGW(TAG, "Ignoring invalid PT field: fan_curve_min_rpm");
     }
 
     if (fan_curve_max_rpm && cJSON_IsString(fan_curve_max_rpm)) {
         if (!factory_parse_fan_curve_csv(fan_curve_max_rpm->valuestring, parsed_curve, FACTORY_FAN_CURVE_POINT_COUNT)) {
-            factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-            return;
+            ESP_LOGW(TAG, "Ignoring invalid PT field: fan_curve_max_rpm");
+        } else {
+            memcpy(effective_max_curve, parsed_curve, sizeof(parsed_curve));
+            snprintf(pt_cfg.fan_curve_max_csv, sizeof(pt_cfg.fan_curve_max_csv), "%s", fan_curve_max_rpm->valuestring);
+            fan_group_changed = true;
+            accepted++;
         }
-        memcpy(effective_max_curve, parsed_curve, sizeof(parsed_curve));
     } else if (fan_curve_max_rpm != NULL) {
-        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-        return;
+        ESP_LOGW(TAG, "Ignoring invalid PT field: fan_curve_max_rpm");
     }
 
     if (fan_curve_duty_points != NULL) {
@@ -465,116 +832,133 @@ static void factory_cmd_config_set(uint32_t tick, const char *cmd, cJSON *root)
                                                   &parsed_duty_point_count,
                                                   parsed_duty_csv,
                                                   sizeof(parsed_duty_csv))) {
-            factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-            return;
+            ESP_LOGW(TAG, "Ignoring invalid PT field: fan_curve_duty_points");
+        } else {
+            snprintf(pt_cfg.fan_curve_duty_csv, sizeof(pt_cfg.fan_curve_duty_csv), "%s", parsed_duty_csv);
+            accepted++;
         }
     }
 
-    if (!factory_validate_fan_limits(effective_target_curve, FACTORY_FAN_CURVE_POINT_COUNT, pt_cfg.fan_min_rpm, pt_cfg.fan_max_rpm) ||
-        !factory_validate_fan_curve_bounds(effective_target_curve,
-                                           effective_min_curve,
-                                           effective_max_curve,
-                                           FACTORY_FAN_CURVE_POINT_COUNT)) {
-        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
+    if (fan_group_changed &&
+        (pt_cfg.fan_max_rpm <= pt_cfg.fan_min_rpm ||
+         !factory_validate_fan_limits(effective_target_curve,
+                                      FACTORY_FAN_CURVE_POINT_COUNT,
+                                      pt_cfg.fan_min_rpm,
+                                      pt_cfg.fan_max_rpm) ||
+         !factory_validate_fan_curve_bounds(effective_target_curve,
+                                            effective_min_curve,
+                                            effective_max_curve,
+                                            FACTORY_FAN_CURVE_POINT_COUNT))) {
+        ESP_LOGW(TAG, "Ignoring incompatible PT fan range/curve fields");
+        pt_cfg.fan_min_rpm = original_pt_cfg.fan_min_rpm;
+        pt_cfg.fan_max_rpm = original_pt_cfg.fan_max_rpm;
+        snprintf(pt_cfg.fan_curve_csv, sizeof(pt_cfg.fan_curve_csv), "%s", original_pt_cfg.fan_curve_csv);
+        snprintf(pt_cfg.fan_curve_min_csv, sizeof(pt_cfg.fan_curve_min_csv), "%s", original_pt_cfg.fan_curve_min_csv);
+        snprintf(pt_cfg.fan_curve_max_csv, sizeof(pt_cfg.fan_curve_max_csv), "%s", original_pt_cfg.fan_curve_max_csv);
+    }
+
+    if (!factory_settings_validate_pt(&pt_cfg)) {
+        ESP_LOGW(TAG, "PT candidate configuration invalid; keeping previous PT settings");
+        pt_cfg = original_pt_cfg;
+        check_fields = 0;
+    }
+    if (factory_settings_save_pt_checks(&pt_cfg, check_fields) != ESP_OK) {
+        factory_send_cmd_response(tick, cmd, false, ERR_FAIL, NULL);
         return;
     }
 
-    cJSON *freq = cJSON_GetObjectItem(param, "freq");
-    if (freq && cJSON_IsNumber(freq)) {
-        final_cfg.freq_mhz = (float)freq->valuedouble;
+    if (pt_cfg.freq_mhz != original_pt_cfg.freq_mhz) {
+        nvs_config_set_float(NVS_CONFIG_FACTORY_PT_FREQ, pt_cfg.freq_mhz);
     }
-
-    cJSON *voltage = cJSON_GetObjectItem(param, "voltage");
-    if (voltage && cJSON_IsNumber(voltage)) {
-        final_cfg.voltage_mv = (uint16_t)voltage->valueint;
+    if (pt_cfg.voltage_mv != original_pt_cfg.voltage_mv) {
+        nvs_config_set_u16(NVS_CONFIG_FACTORY_PT_VOLTAGE, pt_cfg.voltage_mv);
     }
-
-    cJSON *power_min = cJSON_GetObjectItem(param, "power_min");
-    if (power_min && cJSON_IsNumber(power_min)) {
-        pt_cfg.power_min_w = (uint16_t)power_min->valueint;
+    if (pt_cfg.fan_min_rpm != original_pt_cfg.fan_min_rpm) {
+        nvs_config_set_u16(NVS_CONFIG_FACTORY_PT_FAN_SPEED_MIN, pt_cfg.fan_min_rpm);
     }
-
-    cJSON *power_max = cJSON_GetObjectItem(param, "power_max");
-    if (power_max && cJSON_IsNumber(power_max)) {
-        pt_cfg.power_max_w = (uint16_t)power_max->valueint;
+    if (pt_cfg.fan_max_rpm != original_pt_cfg.fan_max_rpm) {
+        nvs_config_set_u16(NVS_CONFIG_FACTORY_PT_FAN_SPEED_MAX, pt_cfg.fan_max_rpm);
     }
-
-    if (fan_curve_target_rpm && cJSON_IsString(fan_curve_target_rpm)) {
-        snprintf(pt_cfg.fan_curve_csv, sizeof(pt_cfg.fan_curve_csv), "%s", fan_curve_target_rpm->valuestring);
-    } else if (fan_curve_target_rpm != NULL) {
-        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-        return;
+    if (pt_cfg.power_min_w != original_pt_cfg.power_min_w) {
+        nvs_config_set_u16(NVS_CONFIG_FACTORY_PT_POWER_MIN, pt_cfg.power_min_w);
     }
-    if (fan_curve_min_rpm && cJSON_IsString(fan_curve_min_rpm)) {
-        snprintf(pt_cfg.fan_curve_min_csv, sizeof(pt_cfg.fan_curve_min_csv), "%s", fan_curve_min_rpm->valuestring);
-    } else if (fan_curve_min_rpm != NULL) {
-        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-        return;
+    if (pt_cfg.power_max_w != original_pt_cfg.power_max_w) {
+        nvs_config_set_u16(NVS_CONFIG_FACTORY_PT_POWER_MAX, pt_cfg.power_max_w);
     }
-    if (fan_curve_max_rpm && cJSON_IsString(fan_curve_max_rpm)) {
-        snprintf(pt_cfg.fan_curve_max_csv, sizeof(pt_cfg.fan_curve_max_csv), "%s", fan_curve_max_rpm->valuestring);
-    } else if (fan_curve_max_rpm != NULL) {
-        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-        return;
+    if (pt_cfg.temp_max_c != original_pt_cfg.temp_max_c) {
+        nvs_config_set_u16(NVS_CONFIG_FACTORY_PT_TEMP_MAX, pt_cfg.temp_max_c);
     }
-    if (fan_curve_duty_points != NULL) {
-        snprintf(pt_cfg.fan_curve_duty_csv, sizeof(pt_cfg.fan_curve_duty_csv), "%s", parsed_duty_csv);
+    if (strcmp(pt_cfg.fan_curve_csv, original_pt_cfg.fan_curve_csv) != 0) {
+        nvs_config_set_string(NVS_CONFIG_FACTORY_FAN_CURVE_TARGET_RPM, pt_cfg.fan_curve_csv);
     }
-
-    if (!factory_settings_validate_pt(&pt_cfg) || !factory_settings_validate_final(&final_cfg)) {
-        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-        return;
+    if (strcmp(pt_cfg.fan_curve_min_csv, original_pt_cfg.fan_curve_min_csv) != 0) {
+        nvs_config_set_string(NVS_CONFIG_FACTORY_FAN_CURVE_MIN_RPM, pt_cfg.fan_curve_min_csv);
     }
-
-    factory_settings_save_pt(&pt_cfg);
-    factory_settings_save_final(&final_cfg);
-    factory_set_fan_sample_config(&fan_sample_cfg);
+    if (strcmp(pt_cfg.fan_curve_max_csv, original_pt_cfg.fan_curve_max_csv) != 0) {
+        nvs_config_set_string(NVS_CONFIG_FACTORY_FAN_CURVE_MAX_RPM, pt_cfg.fan_curve_max_csv);
+    }
+    if (strcmp(pt_cfg.fan_curve_duty_csv, original_pt_cfg.fan_curve_duty_csv) != 0) {
+        nvs_config_set_string(NVS_CONFIG_FACTORY_FAN_CURVE_DUTY_POINTS, pt_cfg.fan_curve_duty_csv);
+    }
+    if (pt_cfg.multi_fan != original_pt_cfg.multi_fan) {
+        nvs_config_set_bool(NVS_CONFIG_FACTORY_MULTI_FAN, pt_cfg.multi_fan);
+    }
+    if (memcmp(&fan_sample_cfg, &original_fan_sample_cfg, sizeof(fan_sample_cfg)) != 0) {
+        factory_set_fan_sample_config(&fan_sample_cfg);
+    }
     vTaskDelay(20 / portTICK_PERIOD_MS);
 
     cJSON *ssid = cJSON_GetObjectItem(param, "ssid");
     if (ssid && cJSON_IsString(ssid)) {
         nvs_config_set_string(NVS_CONFIG_WIFI_SSID, ssid->valuestring);
+        accepted++;
         vTaskDelay(20 / portTICK_PERIOD_MS);
+    } else if (ssid != NULL) {
+        ESP_LOGW(TAG, "Ignoring invalid PT field: ssid");
     }
 
     cJSON *password = cJSON_GetObjectItem(param, "password");
     if (password && cJSON_IsString(password)) {
         nvs_config_set_string(NVS_CONFIG_WIFI_PASS, password->valuestring);
+        accepted++;
         vTaskDelay(20 / portTICK_PERIOD_MS);
+    } else if (password != NULL) {
+        ESP_LOGW(TAG, "Ignoring invalid PT field: password");
     }
 
     cJSON *skip_items = cJSON_GetObjectItem(param, "skip_items");
     if (skip_items != NULL) {
         char *skip_items_csv = factory_build_skip_items_csv_from_array(skip_items);
         if (skip_items_csv == (char *)-1) {
-            factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
-            return;
-        }
-        factory_apply_skip_items_csv(skip_items_csv ? skip_items_csv : "");
-        if (skip_items_csv) {
-            free(skip_items_csv);
-        }
-    }
-
-    cJSON *start_flag = cJSON_GetObjectItem(param, "start_flag");
-    if (start_flag && cJSON_IsNumber(start_flag)) {
-        factory_test_result_t wait_result;
-        if (start_flag->valueint != 0 &&
-            factory_session_get_result(TEST_WAIT_SIGNAL, &wait_result) &&
-            wait_result.progress == TEST_PROGRESS_START) {
-            give_self_test_start_signal();
+            ESP_LOGW(TAG, "Ignoring invalid PT field: skip_items");
+        } else {
+            factory_apply_skip_items_csv(skip_items_csv ? skip_items_csv : "");
+            accepted++;
+            if (skip_items_csv) {
+                free(skip_items_csv);
+            }
         }
     }
 
-    cJSON *restart_auto_flag = cJSON_GetObjectItem(param, "restart_auto_flag");
-    if (restart_auto_flag && cJSON_IsNumber(restart_auto_flag) && restart_auto_flag->valueint != 0) {
+    if (cJSON_IsNumber(pt_restart_action) && pt_restart_action->valueint != 0) {
         nvs_config_set_bool(NVS_CONFIG_SELF_TEST, true);
         nvs_config_set_bool(NVS_CONFIG_MANUAL_FACTORY_AUTO_START, true);
+        (void)nvs_config_wait_pending(NVS_CONFIG_ACTION_WAIT_MS);
         factory_command_query_execute(tick, "/factory/info", root);
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
+        vTaskDelay(pdMS_TO_TICKS(200));
         esp_restart();
+        return;
     }
 
+    factory_test_result_t wait_result;
+    if (cJSON_IsNumber(pt_start_action) && pt_start_action->valueint != 0 &&
+        factory_session_get_result(TEST_WAIT_SIGNAL, &wait_result) &&
+        wait_result.progress == TEST_PROGRESS_START) {
+        (void)nvs_config_wait_pending(NVS_CONFIG_ACTION_WAIT_MS);
+        give_self_test_start_signal();
+    }
+
+    ESP_LOGI(TAG, "PT config accepted fields=%u", (unsigned)accepted);
     factory_command_query_execute(tick, "/factory/info", root);
 }
 
@@ -805,6 +1189,20 @@ static void factory_cmd_confirm(uint32_t tick, const char *cmd, cJSON *root)
 bool factory_command_control_execute(uint32_t tick, const char *cmd, void *root_ptr)
 {
     cJSON *root = (cJSON *)root_ptr;
+    factory_test_mode_t active_mode = factory_session_get_active_mode();
+    bool pt_only_command =
+        strcmp(cmd, "/factory/sn_set") == 0 ||
+        strcmp(cmd, "/factory/confirm") == 0 ||
+        strcmp(cmd, "/factory/resetlow") == 0 ||
+        strcmp(cmd, "/factory/fan") == 0 ||
+        strcmp(cmd, "/factory/fan_calibrate") == 0 ||
+        strcmp(cmd, "/factory/power") == 0 ||
+        strcmp(cmd, "/factory/start") == 0;
+
+    if (pt_only_command && active_mode != FACTORY_TEST_MODE_PT) {
+        factory_send_cmd_response(tick, cmd, false, ERR_INVALID_STATE, NULL);
+        return true;
+    }
 
     if (strcmp(cmd, "/factory/sn_set") == 0) {
         factory_test_result_t sn_result;
@@ -856,8 +1254,24 @@ bool factory_command_control_execute(uint32_t tick, const char *cmd, void *root_
         return true;
     }
 
+    if (strcmp(cmd, "/factory/config_ft2_set") == 0) {
+        factory_cmd_config_ft2_set(tick, cmd, root);
+        return true;
+    }
+
+    if (strcmp(cmd, "/factory/config_ft_set") == 0) {
+        factory_cmd_config_ft_set(tick, cmd, root);
+        return true;
+    }
+
     if (strcmp(cmd, "/factory/disable_log") == 0) {
-        esp_log_level_set("*", ESP_LOG_NONE);
+        factory_protocol_disable_logs();
+        factory_send_cmd_response(tick, cmd, true, ERR_OK, NULL);
+        return true;
+    }
+
+    if (strcmp(cmd, "/factory/enable_log") == 0) {
+        factory_protocol_enable_logs();
         factory_send_cmd_response(tick, cmd, true, ERR_OK, NULL);
         return true;
     }
@@ -876,6 +1290,14 @@ bool factory_command_control_execute(uint32_t tick, const char *cmd, void *root_
     }
 
     if (strcmp(cmd, "/factory/restart") == 0) {
+        if (active_mode == FACTORY_TEST_MODE_FT ||
+            active_mode == FACTORY_TEST_MODE_FT2 ||
+            (active_mode == FACTORY_TEST_MODE_NONE &&
+             (!nvs_config_get_bool(NVS_CONFIG_FACTORY_FINAL_TEST_FINISHED) ||
+              !nvs_config_get_bool(NVS_CONFIG_FACTORY_FT2_FINISHED)))) {
+            factory_send_cmd_response(tick, cmd, false, ERR_INVALID_STATE, NULL);
+            return true;
+        }
         cJSON *param = cJSON_GetObjectItem(root, "param");
         if (param != NULL && !cJSON_IsObject(param)) {
             factory_send_cmd_response(tick, cmd, false, ERR_INVALID_PARAM, NULL);
@@ -896,6 +1318,7 @@ bool factory_command_control_execute(uint32_t tick, const char *cmd, void *root_
             }
         }
         nvs_config_set_bool(NVS_CONFIG_SELF_TEST, true);
+        (void)nvs_config_wait_pending(NVS_CONFIG_ACTION_WAIT_MS);
         factory_send_cmd_response(tick, cmd, true, ERR_OK, NULL);
         vTaskDelay(1000 / portTICK_PERIOD_MS);
         esp_restart();
@@ -903,6 +1326,7 @@ bool factory_command_control_execute(uint32_t tick, const char *cmd, void *root_
     }
 
     if (strcmp(cmd, "/factory/reboot") == 0) {
+        (void)nvs_config_wait_pending(NVS_CONFIG_ACTION_WAIT_MS);
         factory_send_cmd_response(tick, cmd, true, ERR_OK, NULL);
         vTaskDelay(200 / portTICK_PERIOD_MS);
         esp_restart();

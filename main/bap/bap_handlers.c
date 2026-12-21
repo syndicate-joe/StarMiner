@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <ctype.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <math.h>
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs_config.h"
@@ -18,6 +20,7 @@
 #include "bap_subscription.h"
 #include "bap.h"
 #include "asic.h"
+#include "voltage_tuning_config.h"
 
 static const char *TAG = "BAP_HANDLERS";
 
@@ -275,31 +278,28 @@ void BAP_handle_settings(const char *parameter, const char *value) {
     switch (param) {
         case BAP_PARAM_FREQUENCY:
             {
-                float target_frequency = atof(value);
-                
-                if (target_frequency < 100.0f || target_frequency > 800.0f) {
-                    ESP_LOGE(TAG, "Invalid frequency value: %.2f MHz (valid range: 100-800 MHz)", target_frequency);
+                char *end = NULL;
+                errno = 0;
+                float target_frequency = strtof(value, &end);
+                while (end && isspace((unsigned char)*end)) {
+                    end++;
+                }
+                if (end == value || !end || *end != '\0' || errno == ERANGE ||
+                    !isfinite(target_frequency) || target_frequency < 1.0f || target_frequency > UINT16_MAX) {
+                    ESP_LOGE(TAG, "Invalid frequency value: %s", value);
                     BAP_send_message(BAP_CMD_ERR, parameter, "invalid_range");
                     return;
                 }
                 
-                //ESP_LOGI(TAG, "Setting ASIC frequency to %.2f MHz", target_frequency);
-                
-                bool success = ASIC_set_frequency(bap_global_state, target_frequency);
-                
-                if (success) {
-                    //ESP_LOGI(TAG, "Frequency successfully set to %.2f MHz", target_frequency);
-                    
-                    bap_global_state->POWER_MANAGEMENT_MODULE.frequency_value = target_frequency;
-                    nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, target_frequency);
-                    
-                    char freq_str[32];
-                    snprintf(freq_str, sizeof(freq_str), "%.2f", target_frequency);
-                    BAP_send_message(BAP_CMD_ACK, parameter, freq_str);
-                } else {
-                    ESP_LOGE(TAG, "Failed to set frequency to %.2f MHz", target_frequency);
-                    BAP_send_message(BAP_CMD_ERR, parameter, "set_failed");
+                // Use the same configured target as Web/API. Power management applies
+                // frequency after the tuning task has prepared a safe runtime voltage.
+                if (voltage_tuning_config_save_frequency(target_frequency) != ESP_OK) {
+                    BAP_send_message(BAP_CMD_ERR, parameter, "storage_error");
+                    return;
                 }
+                char freq_str[32];
+                snprintf(freq_str, sizeof(freq_str), "%.2f", target_frequency);
+                BAP_send_message(BAP_CMD_ACK, parameter, freq_str);
             }
             break;
 

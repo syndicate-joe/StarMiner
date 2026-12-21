@@ -1,6 +1,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <inttypes.h>
+#include <math.h>
 
 // #include "freertos/event_groups.h"
 // #include "freertos/timers.h"
@@ -35,21 +37,24 @@
 #include "asic.h"
 #include "device_config.h"
 #include "asic_reset.h"
-#include "usb_serial_jtag/usb_serial_jtag.h"
+#include "asic_init.h"
+#include "frequency_transition_bmXX.h"
+#include "self_test/self_test.h"
 #include "self_test/factory_protocol.h"
 #include "factory/factory_settings.h"
 #include "factory/factory_command_utils.h"
 #include "factory/factory_self_test_support.h"
 #include "factory/factory_session.h"
+#include "factory/offline_aging_service.h"
 
 #define GPIO_ASIC_ENABLE CONFIG_GPIO_ASIC_ENABLE
-#define GPIO_BUTTON_BOOT CONFIG_GPIO_BUTTON_BOOT
-#define SELF_TEST_BOOT_BUTTON_DEBOUNCE_MS 50
-#define SELF_TEST_BOOT_BUTTON_RELEASE_TIMEOUT_MS 5000
-#define SELF_TEST_BOOT_BUTTON_POLL_MS 100
 #define FACTORY_FAN_CONTROL_LOW_DUTY_DEFAULT 30
 #define FACTORY_FAN_CONTROL_HIGH_DUTY_DEFAULT 100
 #define FACTORY_FAN_CONTROL_MIN_DELTA_RPM_DEFAULT 1500
+#define PT_LEAKAGE_SAMPLE_COUNT 5U
+#define PT_LEAKAGE_SAMPLE_INTERVAL_MS 200U
+#define PT_LEAKAGE_POWER_ON_SETTLE_MS 1000U
+#define PT_LEAKAGE_POWER_OFF_MS 1000U
 
 /////Test Constants/////
 //Test Difficulty
@@ -63,7 +68,10 @@ static SemaphoreHandle_t snSemaphore;
 static SemaphoreHandle_t confirmSemaphore;
 static bool isFactoryTest = false;
 static bool isFactoryFinalTest = false;
-static bool self_test_button_isr_registered = false;
+static float s_leakage_current_ma = NAN;
+static uint16_t s_leakage_voltage_mv;
+
+static self_test_boot_request_t s_boot_test_request = SELF_TEST_BOOT_REQUEST_NONE;
 
 //local function prototypes
 static void tests_done(GlobalState * GLOBAL_STATE, bool test_result);
@@ -94,15 +102,26 @@ static void self_test_set_stage_detail(factory_test_item_t item, const char *sta
     factory_session_set_detail(item, detail);
 }
 
-static void self_test_set_power_detail(const char *stage, int status)
+static void self_test_set_power_detail(bool tps546, const char *stage)
 {
     char detail[FACTORY_TEST_DETAIL_JSON_LEN];
+    tps546_status_snapshot_t snapshot = {0};
+    bool available = tps546 && TPS546_get_status_snapshot(&snapshot);
 
     snprintf(detail,
              sizeof(detail),
-             "{\"stage\":\"%s\",\"status\":%d}",
+             "{\"stage\":\"%s\",\"status\":%d,\"status_vout\":%d,\"status_iout\":%d,"
+             "\"status_input\":%d,\"status_temperature\":%d,\"status_cml\":%d,"
+             "\"status_other\":%d,\"status_mfr_specific\":%d}",
              stage != NULL ? stage : "unknown",
-             status);
+             available && snapshot.status_word_valid ? snapshot.status_word : -1,
+             available && snapshot.status_vout_valid ? snapshot.status_vout : -1,
+             available && snapshot.status_iout_valid ? snapshot.status_iout : -1,
+             available && snapshot.status_input_valid ? snapshot.status_input : -1,
+             available && snapshot.status_temperature_valid ? snapshot.status_temperature : -1,
+             available && snapshot.status_cml_valid ? snapshot.status_cml : -1,
+             available && snapshot.status_other_valid ? snapshot.status_other : -1,
+             available && snapshot.status_mfr_specific_valid ? snapshot.status_mfr_specific : -1);
     factory_session_set_detail(TEST_POWER, detail);
 }
 
@@ -160,6 +179,7 @@ static void self_test_set_asic_detail(const char *stage,
                                       float hashrate,
                                       float min_hashrate,
                                       float temp,
+                                      float temp_max,
                                       int baud)
 {
     char detail[FACTORY_TEST_DETAIL_JSON_LEN];
@@ -184,54 +204,22 @@ static void self_test_set_asic_detail(const char *stage,
     if (temp > -100.0f) {
         offset += snprintf(detail + offset, sizeof(detail) - offset, ",\"temp\":%.1f", temp);
     }
+    if (temp_max > 0.0f) {
+        offset += snprintf(detail + offset, sizeof(detail) - offset, ",\"temp_max\":%.1f", temp_max);
+    }
     if (baud >= 0) {
         offset += snprintf(detail + offset, sizeof(detail) - offset, ",\"baud\":%d", baud);
+    }
+    if (isfinite(s_leakage_current_ma)) {
+        offset += snprintf(detail + offset, sizeof(detail) - offset,
+                           ",\"leakage_voltage_mv\":%u,\"leakage_current_ma\":%.3f",
+                           s_leakage_voltage_mv, s_leakage_current_ma);
     }
     snprintf(detail + offset, sizeof(detail) - offset, "}");
     factory_session_set_detail(TEST_ASIC, detail);
 }
 
-static bool manual_self_test_requested(void)
-{
-    gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << GPIO_BUTTON_BOOT),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-
-    if (gpio_config(&io_conf) != ESP_OK) {
-        ESP_LOGW(TAG, "Failed to configure BOOT button GPIO for self-test detection");
-        return false;
-    }
-
-    if (gpio_get_level(GPIO_BUTTON_BOOT) != 0) {
-        return false;
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(SELF_TEST_BOOT_BUTTON_DEBOUNCE_MS));
-    if (gpio_get_level(GPIO_BUTTON_BOOT) != 0) {
-        return false;
-    }
-
-    ESP_LOGI(TAG, "BOOT button detected at boot, waiting up to %d ms for release to confirm self-test",
-             SELF_TEST_BOOT_BUTTON_RELEASE_TIMEOUT_MS);
-
-    uint32_t release_wait_ms = 0;
-    while (release_wait_ms < SELF_TEST_BOOT_BUTTON_RELEASE_TIMEOUT_MS) {
-        if (gpio_get_level(GPIO_BUTTON_BOOT) != 0) {
-            ESP_LOGI(TAG, "BOOT button release confirmed, entering manual self-test");
-            return true;
-        }
-        vTaskDelay(pdMS_TO_TICKS(SELF_TEST_BOOT_BUTTON_POLL_MS));
-        release_wait_ms += SELF_TEST_BOOT_BUTTON_POLL_MS;
-    }
-
-    ESP_LOGW(TAG, "BOOT button remained pressed too long, ignoring manual self-test request");
-    return false;
-}
-
-static bool should_test() {
+static bool should_test(self_test_boot_request_t boot_request) {
     bool is_self_test_flag_set = nvs_config_get_bool(NVS_CONFIG_SELF_TEST);
     isFactoryFinalTest = nvs_config_get_bool(NVS_CONFIG_FACTORY_FINAL_TEST);
     ESP_LOGI(TAG, "Factory final test flag[%s]", isFactoryFinalTest ? "true" : "false");
@@ -246,11 +234,11 @@ static bool should_test() {
 
     if (is_self_test_flag_set) {
         isFactoryTest = true;
+        s_boot_test_request = SELF_TEST_BOOT_REQUEST_FACTORY;
         return true;
     }
-    // Manual entry requires a deliberate hold-and-release sequence to avoid
-    // false triggers from a stuck BOOT button during power-on.
-    return manual_self_test_requested();
+    s_boot_test_request = boot_request;
+    return s_boot_test_request == SELF_TEST_BOOT_REQUEST_FACTORY;
 }
 
 static void reset_self_test_short() {
@@ -265,25 +253,9 @@ static void reset_self_test_long() {
     xSemaphoreGive(buttonConfirmSemaphore);
 }
 
-static void IRAM_ATTR self_test_button_isr_handler(void *arg)
-{
-    if (gpio_get_level(GPIO_BUTTON_BOOT) == 0 && buttonConfirmSemaphore != NULL) {
-        BaseType_t task_woken = pdFALSE;
-        xSemaphoreGiveFromISR(buttonConfirmSemaphore, &task_woken);
-        if (task_woken == pdTRUE) {
-            portYIELD_FROM_ISR();
-        }
-    }
-}
-
 esp_err_t test_display(GlobalState * GLOBAL_STATE) {
-    // Display testing
-    if (display_init(GLOBAL_STATE) != ESP_OK) {
-        return ESP_FAIL;
-    }
-
     if (GLOBAL_STATE->SYSTEM_MODULE.is_screen_active) {
-        ESP_LOGI(TAG, "DISPLAY init success!");
+        ESP_LOGI(TAG, "DISPLAY is active");
     } else {
         ESP_LOGW(TAG, "DISPLAY not found!");
         return ESP_FAIL;
@@ -292,49 +264,20 @@ esp_err_t test_display(GlobalState * GLOBAL_STATE) {
     return ESP_OK;
 }
 
-static esp_err_t test_input_without_screen(void)
-{
-    gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << GPIO_BUTTON_BOOT),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .intr_type = GPIO_INTR_NEGEDGE,
-    };
-
-    if (gpio_config(&io_conf) != ESP_OK) {
-        return ESP_FAIL;
-    }
-
-    if (!self_test_button_isr_registered) {
-        if (gpio_isr_handler_add(GPIO_BUTTON_BOOT, self_test_button_isr_handler, NULL) != ESP_OK) {
-            return ESP_FAIL;
-        }
-        self_test_button_isr_registered = true;
-    }
-
-    ESP_LOGI(TAG, "INPUT test GPIO init success without screen");
-    return ESP_OK;
-}
-
 esp_err_t test_input(GlobalState * GLOBAL_STATE) {
-    // Input testing
-    if (input_init(reset_self_test_short, reset_self_test_long) != ESP_OK) {
+    (void)GLOBAL_STATE;
+    if (!input_is_initialized()) {
+        ESP_LOGE(TAG, "INPUT driver is not initialized");
         return ESP_FAIL;
     }
-
-    ESP_LOGI(TAG, "INPUT init success!");
+    input_set_callbacks(reset_self_test_short, reset_self_test_long);
+    ESP_LOGI(TAG, "INPUT callbacks activated");
 
     return ESP_OK;
 }
 
 esp_err_t test_screen(GlobalState * GLOBAL_STATE) {
-    // Screen testing
-    if (screen_start(GLOBAL_STATE) != ESP_OK) {
-        return ESP_FAIL;
-    }
-
-    ESP_LOGI(TAG, "SCREEN start success!");
-    return ESP_OK;
+    return GLOBAL_STATE->SYSTEM_MODULE.is_screen_active ? ESP_OK : ESP_FAIL;
 }
 
 static esp_err_t run_screen_stage(GlobalState *GLOBAL_STATE, bool screen_skipped)
@@ -367,18 +310,12 @@ static esp_err_t run_screen_stage(GlobalState *GLOBAL_STATE, bool screen_skipped
 
 static esp_err_t run_input_stage(GlobalState *GLOBAL_STATE, bool screen_skipped)
 {
+    (void)screen_skipped;
     factory_test_update(TEST_INPUT, TEST_PROGRESS_START, TEST_NODE, 0);
 
-    if (screen_skipped) {
-        if (test_input_without_screen() != ESP_OK) {
-            factory_test_update(TEST_INPUT, TEST_PROGRESS_FAILED, ERR_INPUT, 0);
-            return ESP_FAIL;
-        }
-    } else {
-        if (test_input(GLOBAL_STATE) != ESP_OK) {
-            factory_test_update(TEST_INPUT, TEST_PROGRESS_FAILED, ERR_INPUT, 0);
-            return ESP_FAIL;
-        }
+    if (test_input(GLOBAL_STATE) != ESP_OK) {
+        factory_test_update(TEST_INPUT, TEST_PROGRESS_FAILED, ERR_INPUT, 0);
+        return ESP_FAIL;
     }
     return ESP_OK;
 }
@@ -502,17 +439,19 @@ static esp_err_t run_precheck_stages(GlobalState *GLOBAL_STATE)
     factory_test_update(TEST_PERIPHERALS, TEST_PROGRESS_START, TEST_NODE, 0);
     if (test_init_peripherals(GLOBAL_STATE) != ESP_OK) {
         factory_test_update(TEST_PERIPHERALS, TEST_PROGRESS_FAILED, ERR_PERIPHERALS, 0);
+        factory_test_update_item(TEST_PERIPHERALS);
+        return ESP_FAIL;
     }
     factory_test_update(TEST_PERIPHERALS, TEST_PROGRESS_PASS, TEST_OK, 0);
 
     factory_test_update(TEST_POWER, TEST_PROGRESS_START, TEST_NODE, 0);
     if (test_voltage_regulator(GLOBAL_STATE) != ESP_OK) {
-        self_test_set_power_detail("detect", -1);
+        self_test_set_power_detail(GLOBAL_STATE->DEVICE_CONFIG.TPS546, "detect");
         factory_test_update(TEST_POWER, TEST_PROGRESS_FAILED, ERR_POWER_DETECT, 0);
     }
 
     VCORE_set_voltage(GLOBAL_STATE, 0.0f);
-    asic_hold_reset_low();
+    esp_err_t reset_err = asic_hold_reset_low();
     Thermal_set_fan_percent(&GLOBAL_STATE->DEVICE_CONFIG, 1.0f);
 
     if(factory_test_get_code(TEST_PERIPHERALS) != TEST_OK) {
@@ -526,6 +465,12 @@ static esp_err_t run_precheck_stages(GlobalState *GLOBAL_STATE)
         return ESP_FAIL;
     }
     factory_test_update_item(TEST_POWER);
+
+    if (reset_err != ESP_OK) {
+        self_test_set_stage_detail(TEST_ASIC, "reset");
+        factory_test_update(TEST_ASIC, TEST_PROGRESS_FAILED, ERR_ASIC_RESET, 0);
+        return ESP_FAIL;
+    }
 
     factory_test_update(TEST_PSRAM, TEST_PROGRESS_START, TEST_NODE, 0);
     if(test_psram(GLOBAL_STATE) != ESP_OK) {
@@ -541,6 +486,91 @@ static void self_test_fail(GlobalState *GLOBAL_STATE, factory_test_item_t item, 
 {
     factory_test_update(item, TEST_PROGRESS_FAILED, code, value);
     tests_done(GLOBAL_STATE, false);
+}
+
+static bool measure_leakage_current(float *current_ma)
+{
+    float samples[PT_LEAKAGE_SAMPLE_COUNT];
+    unsigned lowest = 0;
+    unsigned highest = 0;
+    for (unsigned i = 0; i < PT_LEAKAGE_SAMPLE_COUNT; ++i) {
+        if (i > 0) vTaskDelay(pdMS_TO_TICKS(PT_LEAKAGE_SAMPLE_INTERVAL_MS));
+        if (TPS546_read_iout(&samples[i]) != ESP_OK || !isfinite(samples[i])) return false;
+        if (samples[i] < samples[lowest]) lowest = i;
+        // Keep the last maximum so equal readings still discard two samples.
+        if (samples[i] >= samples[highest]) highest = i;
+    }
+
+    float sum = 0.0f;
+    for (unsigned i = 0; i < PT_LEAKAGE_SAMPLE_COUNT; ++i) {
+        if (i != lowest && i != highest) sum += samples[i];
+    }
+    *current_ma = (sum / (PT_LEAKAGE_SAMPLE_COUNT - 2)) * 1000.0f;
+    return true;
+}
+
+static bool run_asic_leakage_stage(GlobalState *state, const FactoryPtConfig *cfg)
+{
+    s_leakage_current_ma = NAN;
+    s_leakage_voltage_mv = cfg->leakage_voltage_mv;
+
+    factory_test_update(TEST_ASIC, TEST_PROGRESS_START, TEST_NODE, 0);
+    const char *reason = NULL;
+
+    // Factory power/reset commands share this lock with the measurement.
+    VCORE_control_lock();
+    if (cfg->leakage_voltage_mv == 0 ||
+        cfg->leakage_voltage_mv > FACTORY_PT_LEAKAGE_MAX_VOLTAGE_MV ||
+        cfg->leakage_settle_ms < FACTORY_PT_LEAKAGE_MIN_SETTLE_MS ||
+        cfg->leakage_min_ma > cfg->leakage_max_ma) {
+        reason = "config";
+    } else if (!state->DEVICE_CONFIG.TPS546) {
+        reason = "unsupported";
+    } else {
+        vTaskDelay(pdMS_TO_TICKS(cfg->leakage_settle_ms));
+        if (VCORE_set_voltage(state, cfg->leakage_voltage_mv / 1000.0f) != ESP_OK) {
+            reason = "voltage";
+        }
+    }
+
+    if (!reason) {
+        vTaskDelay(pdMS_TO_TICKS(PT_LEAKAGE_POWER_ON_SETTLE_MS));
+        if (VCORE_get_voltage_mv(state) <= 0) {
+            reason = "voltage";
+        } else if (!measure_leakage_current(&s_leakage_current_ma)) {
+            reason = "read_iout";
+        } else if ((double)s_leakage_current_ma < cfg->leakage_min_ma ||
+                   (double)s_leakage_current_ma > cfg->leakage_max_ma) {
+            reason = "range";
+        }
+    }
+    esp_err_t power_off = VCORE_set_voltage(state, 0.0f);
+    if (!reason) {
+        if (power_off == ESP_OK) {
+            vTaskDelay(pdMS_TO_TICKS(PT_LEAKAGE_POWER_OFF_MS));
+        } else {
+            reason = "power_off";
+        }
+    }
+    VCORE_control_unlock();
+
+    if (!reason) {
+        ESP_LOGI(TAG, "ASIC leakage: %u mV, %.3f mA", cfg->leakage_voltage_mv, s_leakage_current_ma);
+        self_test_set_asic_detail("leakage", -1, -1, -1.0f, -1.0f, -101.0f, -1.0f, -1);
+        return true;
+    }
+
+    char current[32] = "null";
+    bool measured = isfinite(s_leakage_current_ma);
+    if (measured) snprintf(current, sizeof(current), "%.3f", s_leakage_current_ma);
+    char detail[FACTORY_TEST_DETAIL_JSON_LEN];
+    snprintf(detail, sizeof(detail),
+             "{\"stage\":\"leakage\",\"reason\":\"%s\",\"leakage_voltage_mv\":%u,"
+             "\"leakage_current_ma\":%s,\"leakage_min_ma\":%" PRId32 ",\"leakage_max_ma\":%" PRId32 "}",
+             reason, cfg->leakage_voltage_mv, current, cfg->leakage_min_ma, cfg->leakage_max_ma);
+    factory_session_set_detail(TEST_ASIC, detail);
+    self_test_fail(state, TEST_ASIC, ERR_ASIC_LEAKAGE, measured ? s_leakage_current_ma : 0);
+    return false;
 }
 
 static void self_test_fail_with_log(GlobalState *GLOBAL_STATE, factory_test_item_t item, int16_t code, double value, const char *log_msg)
@@ -582,16 +612,22 @@ static void self_test_prepare_pass_ui(GlobalState *GLOBAL_STATE)
     factory_test_update_finish_pass();
     factory_self_test_apply_pass_settings(isFactoryTest);
     ESP_LOGI(TAG, "SELF-TEST PASS! -- Press RESET button to restart.");
-    GLOBAL_STATE->SELF_TEST_UI_MODULE.result = "SELF-TEST PASS!";
-    GLOBAL_STATE->SELF_TEST_UI_MODULE.finished = "Press RESET button to restart.";
+    SelfTestUiModule *self_test_ui = &GLOBAL_STATE->SELF_TEST_UI_MODULE;
+    if (self_test_ui_text_lock(self_test_ui, pdMS_TO_TICKS(SELF_TEST_UI_LOCK_TIMEOUT_MS))) {
+        self_test_ui->result = "SELF-TEST PASS!";
+        self_test_ui->finished = "Press RESET button to restart.";
+        self_test_ui_text_unlock(self_test_ui);
+    } else {
+        ESP_LOGW(TAG, "Self-test UI text lock timeout; PASS text unchanged");
+    }
 }
 
-esp_err_t init_voltage_regulator(GlobalState * GLOBAL_STATE) {
-    ESP_RETURN_ON_ERROR(VCORE_init(GLOBAL_STATE), TAG, "VCORE init failed!");
-
+static esp_err_t set_self_test_initial_voltage(GlobalState *GLOBAL_STATE)
+{
     uint16_t initial_voltage = factory_self_test_get_initial_voltage_mv(GLOBAL_STATE);
+    ESP_LOGI(TAG, "PT setting initial ASIC voltage to %u mV", (unsigned)initial_voltage);
     ESP_RETURN_ON_ERROR(VCORE_set_voltage(GLOBAL_STATE, initial_voltage / 1000.0), TAG, "VCORE set voltage failed!");
-    
+
     return ESP_OK;
 }
 
@@ -617,8 +653,8 @@ esp_err_t test_voltage_regulator(GlobalState * GLOBAL_STATE) {
         gpio_set_level(GPIO_ASIC_ENABLE, 0);
     }
 
-    if (init_voltage_regulator(GLOBAL_STATE) != ESP_OK) {
-        ESP_LOGE(TAG, "VCORE init failed!");
+    if (set_self_test_initial_voltage(GLOBAL_STATE) != ESP_OK) {
+        ESP_LOGE(TAG, "PT initial VCORE setting failed!");
         return ESP_FAIL;
     }
 
@@ -635,9 +671,6 @@ esp_err_t test_voltage_regulator(GlobalState * GLOBAL_STATE) {
 }
 
 esp_err_t test_init_peripherals(GlobalState * GLOBAL_STATE) {
-    
-    ESP_RETURN_ON_ERROR(Thermal_init(&GLOBAL_STATE->DEVICE_CONFIG), TAG, "THERMAL init failed");
-
     ESP_RETURN_ON_ERROR(Thermal_set_fan_percent(&GLOBAL_STATE->DEVICE_CONFIG, 1), TAG, "THERMAL set fan percent failed");
 
     ESP_LOGI(TAG, "Peripherals init success!");
@@ -694,6 +727,7 @@ static void self_test_feed_back(void *arg)
             float power = 0;
 
 #if !CONFIG_EFUSE_BACKFILL_ONLY
+            GLOBAL_STATE->POWER_MANAGEMENT_MODULE.ambi_temp = Thermal_get_ambient_temp(&GLOBAL_STATE->DEVICE_CONFIG);
             fan_speed = Thermal_get_fan_speed(&GLOBAL_STATE->DEVICE_CONFIG);
             core_voltage = VCORE_get_voltage_mv(GLOBAL_STATE);
             asic_temp = Thermal_get_chip_temp_sensor(GLOBAL_STATE);
@@ -709,31 +743,43 @@ static void self_test_feed_back(void *arg)
 }
 
 
-bool self_test(void * pvParameters)
+bool self_test(void *pvParameters, self_test_boot_request_t boot_request)
 {
     GlobalState * GLOBAL_STATE = (GlobalState *) pvParameters;
-    FactoryPtConfig pt_cfg;
-    FinalTestConfig final_cfg;
+    DeviceOperatingConfig operating_cfg;
     FinalTestResult final_result;
 
-    memset(&pt_cfg, 0, sizeof(pt_cfg));
-    memset(&final_cfg, 0, sizeof(final_cfg));
+    memset(&operating_cfg, 0, sizeof(operating_cfg));
     memset(&final_result, 0, sizeof(final_result));
-    factory_settings_load_pt(&pt_cfg);
-    factory_settings_load_final(&final_cfg);
+    factory_settings_load_device_operating(&operating_cfg);
     factory_settings_load_final_result(&final_result);
 
     // Should we run the self-test?
-    if (!should_test()){
-        if(isFactoryFinalTest){
+    if (!should_test(boot_request)){
+        if (s_boot_test_request == SELF_TEST_BOOT_REQUEST_OFFLINE_AGING || offline_aging_auto_required()) {
+            factory_session_set_active_mode(FACTORY_TEST_MODE_FT2);
+            bool started = offline_aging_run(
+                GLOBAL_STATE,
+                s_boot_test_request == SELF_TEST_BOOT_REQUEST_OFFLINE_AGING);
+            if (!started) {
+                factory_session_set_active_mode(FACTORY_TEST_MODE_NONE);
+            }
+            return started;
+        } else if(s_boot_test_request == SELF_TEST_BOOT_REQUEST_ONLINE_AGING || isFactoryFinalTest){
             vTaskDelay(1000 / portTICK_PERIOD_MS);
             GLOBAL_STATE->SELF_TEST_MODULE.is_pt = false;
+            GLOBAL_STATE->SELF_TEST_MODULE.is_offline = false;
+            GLOBAL_STATE->SELF_TEST_MODULE.aging_ready = false;
             GLOBAL_STATE->SELF_TEST_MODULE.is_active = true;
+            factory_session_set_active_mode(FACTORY_TEST_MODE_FT);
+            if (factory_settings_reset_final_result() != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to reset online aging result state");
+            }
             nvs_config_set_bool(NVS_CONFIG_FACTORY_FINAL_TEST, false);
 
         }else{
-            ESP_LOGI(TAG, "Skipping self-test, freq: %.2f, voltage: %d, hashrate: %.2f Gh/s, power: %.2f W", final_cfg.freq_mhz,
-                                                                                                      final_cfg.voltage_mv,
+            ESP_LOGI(TAG, "Skipping self-test, freq: %.2f, voltage: %d, hashrate: %.2f Gh/s, power: %.2f W", operating_cfg.asic_frequency_mhz,
+                                                                                                      operating_cfg.asic_voltage_mv,
                                                                                                       final_result.last_ghs,
                                                                                                       final_result.last_power_w);
         }
@@ -747,7 +793,18 @@ bool self_test(void * pvParameters)
     }
 
     GLOBAL_STATE->SELF_TEST_MODULE.is_pt = true;
+    GLOBAL_STATE->SELF_TEST_MODULE.is_offline = false;
+    GLOBAL_STATE->SELF_TEST_MODULE.aging_ready = false;
     GLOBAL_STATE->SELF_TEST_MODULE.is_active = true;
+    factory_session_set_active_mode(FACTORY_TEST_MODE_PT);
+    if (factory_settings_reset_pt_result() != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to reset PT result state");
+    }
+
+    if (SYSTEM_init_runtime_peripherals(GLOBAL_STATE) != ESP_OK) {
+        ESP_LOGE(TAG, "PT runtime peripheral initialization incomplete; continue self-test diagnostics");
+    }
+    input_set_callbacks(NULL, NULL);
 
     // Create a binary semaphore
     buttonConfirmSemaphore = xSemaphoreCreateBinary();
@@ -755,21 +812,20 @@ bool self_test(void * pvParameters)
     snSemaphore = xSemaphoreCreateBinary();
     confirmSemaphore = xSemaphoreCreateBinary();
 
-    gpio_install_isr_service(0);
-
     if (buttonConfirmSemaphore == NULL || startSemaphore == NULL ||
         snSemaphore == NULL || confirmSemaphore == NULL) {
         ESP_LOGE(TAG, "Failed to create semaphore");
+        factory_settings_set_pt_result(true, false);
+        GLOBAL_STATE->SELF_TEST_MODULE.is_success = false;
+        GLOBAL_STATE->SELF_TEST_MODULE.is_finished = true;
+        GLOBAL_STATE->SELF_TEST_MODULE.is_all_finished = true;
         return true;
     }
 
     factory_self_test_log_pt_config();
 
 
-    SYSTEM_init_system(pvParameters);
-
-    usb_serial_jtag_init();
-    factory_protocol_init(GLOBAL_STATE);
+    GLOBAL_STATE->SELF_TEST_MODULE.aging_ready = true;
 
     xTaskCreate(self_test_feed_back, "self_test_feed_back", 4096, pvParameters, 10, NULL);
 
@@ -785,7 +841,7 @@ bool self_test(void * pvParameters)
         self_test_abort(GLOBAL_STATE);
     }
 
-    esp_log_level_set("*", ESP_LOG_NONE);
+    factory_protocol_disable_logs();
     //esp_log_level_set(TAG, ESP_LOG_VERBOSE);
 
     bool screen_skipped = factory_test_should_skip(TEST_SCREEN);
@@ -808,21 +864,26 @@ bool self_test(void * pvParameters)
         return true;
     }
 
-    uint16_t initial_voltage = factory_self_test_get_initial_voltage_mv(GLOBAL_STATE);
-    ESP_RETURN_ON_ERROR(VCORE_set_voltage(GLOBAL_STATE, initial_voltage / 1000.0), TAG, "VCORE set voltage failed!");
+    FactoryPtConfig pt_cfg = {0};
+    factory_settings_load_pt(&pt_cfg);
+    if (!run_asic_leakage_stage(GLOBAL_STATE, &pt_cfg)) return true;
+    if (VCORE_set_voltage(GLOBAL_STATE, pt_cfg.voltage_mv / 1000.0f) != ESP_OK) {
+        self_test_set_power_detail(GLOBAL_STATE->DEVICE_CONFIG.TPS546, "volt");
+        self_test_fail(GLOBAL_STATE, TEST_POWER, ERR_POWER_VOLT, pt_cfg.voltage_mv);
+        return true;
+    }
 
     vTaskDelay(500 / portTICK_PERIOD_MS);
 
 
-    factory_test_update(TEST_ASIC, TEST_PROGRESS_START, TEST_NODE, 0);
     if (asic_reset() != ESP_OK) {
-        self_test_set_asic_detail("reset", -1, -1, -1.0f, -1.0f, -101.0f, -1);
+        self_test_set_asic_detail("reset", -1, -1, -1.0f, -1.0f, -101.0f, -1.0f, -1);
         self_test_fail(GLOBAL_STATE, TEST_ASIC, ERR_ASIC_RESET, 0);
     }
 
     //test for number of ASICs
     if (SERIAL_init() != ESP_OK) {
-        self_test_set_asic_detail("detect", -1, -1, -1.0f, -1.0f, -101.0f, -1);
+        self_test_set_asic_detail("detect", -1, -1, -1.0f, -1.0f, -101.0f, -1.0f, -1);
         self_test_fail_with_log(GLOBAL_STATE, TEST_ASIC, ERR_ASIC_DETECT, 0, "SERIAL init failed!");
     }
 
@@ -831,6 +892,18 @@ bool self_test(void * pvParameters)
     GLOBAL_STATE->DEVICE_CONFIG.family.asic.difficulty = DIFFICULTY;
 
     uint8_t chips_detected = ASIC_init(GLOBAL_STATE);
+    frequency_transition_result_t frequency_result = frequency_transition_get_result();
+    if (chips_detected == 0 && asic_handle_frequency_failure(GLOBAL_STATE)) {
+        float temperature = frequency_result.temperature;
+        bool tps = frequency_result.source == FREQUENCY_TEMPERATURE_TPS;
+        self_test_set_asic_detail(tps ? "ramp_tps_temp" : "ramp_temp", chips_detected,
+                                 -1, -1, -1, temperature, frequency_result.limit, -1);
+        self_test_fail(GLOBAL_STATE, tps ? TEST_POWER : TEST_ASIC,
+            tps ? ERR_POWER_REG :
+                (frequency_result.error == FREQUENCY_TRANSITION_OVERHEAT ? ERR_ASIC_TEMP_HIGH : ERR_ASIC_TEMP),
+            temperature);
+        return true; // PT handled; do not fall through to normal startup.
+    }
     uint8_t chips_expected = GLOBAL_STATE->DEVICE_CONFIG.family.asic_count;
     ESP_LOGI(TAG, "%u chips detected, %u expected", chips_detected, chips_expected);
 
@@ -841,6 +914,7 @@ bool self_test(void * pvParameters)
                                   -1.0f,
                                   -1.0f,
                                   -101.0f,
+                                  -1.0f,
                                   -1);
         self_test_fail_with_logf(GLOBAL_STATE,
                                  TEST_ASIC,
@@ -852,13 +926,8 @@ bool self_test(void * pvParameters)
     }
 
     //test for voltage regulator faults
-    uint16_t power_status = 0;
-    int power_status_detail = -1;
-    if (test_vreg_faults_status(GLOBAL_STATE, &power_status) != ESP_OK) {
-        if (GLOBAL_STATE->DEVICE_CONFIG.TPS546) {
-            power_status_detail = power_status;
-        }
-        self_test_set_power_detail("vreg", power_status_detail);
+    if (test_vreg_faults_status(GLOBAL_STATE, NULL) != ESP_OK) {
+        self_test_set_power_detail(GLOBAL_STATE->DEVICE_CONFIG.TPS546, "vreg");
         self_test_fail_with_log(GLOBAL_STATE, TEST_POWER, ERR_POWER_REG, 0, "VCORE check fault failed!");
     }
     GLOBAL_STATE->ASIC_initalized = true;
@@ -874,6 +943,7 @@ bool self_test(void * pvParameters)
                                   -1.0f,
                                   -1.0f,
                                   -101.0f,
+                                  -1.0f,
                                   baud);
         self_test_fail_with_log(GLOBAL_STATE, TEST_ASIC, ERR_ASIC_UART, 0, "SERIAL set baud failed!");
     }
@@ -885,6 +955,7 @@ bool self_test(void * pvParameters)
                                   -1.0f,
                                   -1.0f,
                                   -101.0f,
+                                  -1.0f,
                                   baud);
         self_test_fail_with_log(GLOBAL_STATE, TEST_ASIC, ERR_ASIC_PROCESS_RESULT, 0, "ASIC test buffer allocation failed!");
     }
@@ -898,11 +969,14 @@ bool self_test(void * pvParameters)
 
     //(*GLOBAL_STATE->ASIC_functions.send_work_fn)(GLOBAL_STATE, &job);
     ASIC_send_work(GLOBAL_STATE, &job);
-    float hashrate = factory_self_test_measure_hashrate_ghs(GLOBAL_STATE, &job, 5000, DIFFICULTY);
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    SERIAL_clear_buffer(); // Discard buffered nonces from the warm-up period.
+    float hashrate = factory_self_test_measure_hashrate_ghs(GLOBAL_STATE, 5000, DIFFICULTY);
 
     vTaskDelay(10 / portTICK_PERIOD_MS);
 
-    float expected_hashrate_mhs = factory_self_test_expected_hashrate_ghs(GLOBAL_STATE);
+    float expected_hashrate_mhs = factory_self_test_expected_hashrate_ghs(
+        GLOBAL_STATE, pt_cfg.hashrate_min_percent);
 
     ESP_LOGI(TAG, "Hashrate: %.2f Gh/s, Expected: %.2f Gh/s", hashrate, expected_hashrate_mhs);
 
@@ -913,6 +987,7 @@ bool self_test(void * pvParameters)
                                   hashrate,
                                   expected_hashrate_mhs,
                                   -101.0f,
+                                  -1.0f,
                                   baud);
         self_test_fail(GLOBAL_STATE, TEST_ASIC, ERR_ASIC_PROCESS_RESULT, 0);
     }else if (hashrate < expected_hashrate_mhs) {
@@ -922,6 +997,7 @@ bool self_test(void * pvParameters)
                                   hashrate,
                                   expected_hashrate_mhs,
                                   -101.0f,
+                                  -1.0f,
                                   baud);
         self_test_fail(GLOBAL_STATE, TEST_ASIC, ERR_ASIC_HASHRATE, (double)(hashrate));
     }
@@ -940,8 +1016,19 @@ bool self_test(void * pvParameters)
                                   hashrate,
                                   expected_hashrate_mhs,
                                   asic_temp,
+                                  pt_cfg.temp_max_c,
                                   baud);
         self_test_fail(GLOBAL_STATE, TEST_ASIC, ERR_ASIC_TEMP, (double)(asic_temp));
+    } else if (asic_temp > pt_cfg.temp_max_c) {
+        self_test_set_asic_detail("temp_high",
+                                  chips_detected,
+                                  chips_expected,
+                                  hashrate,
+                                  expected_hashrate_mhs,
+                                  asic_temp,
+                                  pt_cfg.temp_max_c,
+                                  baud);
+        self_test_fail(GLOBAL_STATE, TEST_ASIC, ERR_ASIC_TEMP_HIGH, (double)(asic_temp));
     }
     self_test_set_asic_detail("ok",
                               chips_detected,
@@ -949,20 +1036,21 @@ bool self_test(void * pvParameters)
                               hashrate,
                               expected_hashrate_mhs,
                               asic_temp,
+                              pt_cfg.temp_max_c,
                               baud);
     factory_test_update(TEST_ASIC, TEST_PROGRESS_PASS, TEST_OK, (double)(hashrate));
 
     if (factory_self_test_run_core_voltage(GLOBAL_STATE) != ESP_OK) {
-        self_test_set_power_detail("volt", power_status_detail);
+        self_test_set_power_detail(GLOBAL_STATE->DEVICE_CONFIG.TPS546, "volt");
         self_test_fail(GLOBAL_STATE, TEST_POWER, ERR_POWER_VOLT, (double)VCORE_get_voltage_mv(GLOBAL_STATE));
     }
 
     float r_power = 0.0f;
     if (factory_self_test_run_power_consumption(GLOBAL_STATE, &r_power) != ESP_OK) {
-        self_test_set_power_detail("watt", power_status_detail);
+        self_test_set_power_detail(GLOBAL_STATE->DEVICE_CONFIG.TPS546, "watt");
         self_test_fail(GLOBAL_STATE, TEST_POWER, ERR_POWER_WATT, (double)r_power);
     }
-    self_test_set_power_detail("ok", power_status_detail);
+    self_test_set_power_detail(GLOBAL_STATE->DEVICE_CONFIG.TPS546, "ok");
     factory_test_update(TEST_POWER, TEST_PROGRESS_PASS, TEST_OK, (double)Power_get_power(GLOBAL_STATE));
 
     VCORE_set_voltage(GLOBAL_STATE, 0.0f);
@@ -1002,6 +1090,12 @@ bool self_test(void * pvParameters)
 static void tests_done(GlobalState * GLOBAL_STATE, bool isTestPassed) 
 {
     VCORE_set_voltage(GLOBAL_STATE, 0.0f);
+
+    if (factory_settings_set_pt_result(true, isTestPassed) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to persist PT terminal result");
+    }
+    GLOBAL_STATE->SELF_TEST_MODULE.is_success = isTestPassed;
+    GLOBAL_STATE->SELF_TEST_MODULE.is_all_finished = true;
 
     if (isTestPassed) {
         self_test_prepare_pass_ui(GLOBAL_STATE);

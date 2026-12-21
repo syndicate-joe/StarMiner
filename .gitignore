@@ -39,6 +39,7 @@ __pycache__/
 /doc/protocol_yaml
 
 # Local root artifacts
+/.data/
 /plan.md
 /plan_log/
 /*.bin

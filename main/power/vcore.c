@@ -1,8 +1,12 @@
+#include "startup_cooling.h"
 #include <stdio.h>
 #include <math.h>
+#include <string.h>
 #include "esp_log.h"
 
 #include "vcore.h"
+#include "voltage_tuning.h"
+#include "freertos/semphr.h"
 #include "adc.h"
 #include "DS4432U.h"
 #include "TPS546.h"
@@ -13,6 +17,22 @@
 #define GPIO_PLUG_SENSE  CONFIG_GPIO_PLUG_SENSE
 
 static const char *TAG = "vcore";
+static SemaphoreHandle_t s_control_lock;
+
+void VCORE_control_lock(void)
+{
+    if (s_control_lock) xSemaphoreTakeRecursive(s_control_lock, portMAX_DELAY);
+}
+
+bool VCORE_control_try_lock(void)
+{
+    return !s_control_lock || xSemaphoreTakeRecursive(s_control_lock, 0) == pdTRUE;
+}
+
+void VCORE_control_unlock(void)
+{
+    if (s_control_lock) xSemaphoreGiveRecursive(s_control_lock);
+}
 
 static TPS546_CONFIG TPS546_CONFIG_GAMMA_V2 = {
     /* vin voltage */
@@ -80,6 +100,8 @@ static TPS546_CONFIG TPS546_CONFIG_HEX = {
 
 esp_err_t VCORE_init(GlobalState * GLOBAL_STATE)
 {
+    if (!s_control_lock) s_control_lock = xSemaphoreCreateRecursiveMutex();
+    if (!s_control_lock) return ESP_ERR_NO_MEM;
     ESP_RETURN_ON_FALSE(GLOBAL_STATE->DEVICE_CONFIG.family.voltage_domains != 0, ESP_FAIL, TAG, "voltage_domains not defined");
 
     if (GLOBAL_STATE->DEVICE_CONFIG.DS4432U) {
@@ -115,10 +137,18 @@ esp_err_t VCORE_init(GlobalState * GLOBAL_STATE)
                     ESP_LOGI(TAG, "Using GAMMA 5V TPS546 configuration");
                 }
                 break;
-            case GAMMA_V2:
-                ESP_RETURN_ON_ERROR(TPS546_init(TPS546_CONFIG_GAMMA_V2, apply_ovf_fix), TAG, "TPS546 init failed!");
+            case GAMMA_V2: {
+                TPS546_CONFIG config = TPS546_CONFIG_GAMMA_V2;
+                if (GLOBAL_STATE->DEVICE_CONFIG.board_version &&
+                    strcmp(GLOBAL_STATE->DEVICE_CONFIG.board_version, "601a") == 0 &&
+                    GLOBAL_STATE->DEVICE_CONFIG.hw_ver_detect && device_config_is_hw_version_v5()) {
+                    config.TPS546_INIT_IOUT_OC_WARN_LIMIT = 35.0;
+                    config.TPS546_INIT_IOUT_OC_FAULT_LIMIT = 40.0;
+                }
+                ESP_RETURN_ON_ERROR(TPS546_init(config, apply_ovf_fix), TAG, "TPS546 init failed!");
                 ESP_LOGI(TAG, "Using GAMMA_V2 TPS546 configuration");
                 break;
+            }
             default:
                 ESP_RETURN_ON_ERROR(TPS546_init(TPS546_CONFIG_DEFAULT, apply_ovf_fix), TAG, "TPS546 init failed!");
                 break;
@@ -151,7 +181,7 @@ esp_err_t VCORE_init(GlobalState * GLOBAL_STATE)
     return ESP_OK;
 }
 
-esp_err_t VCORE_set_voltage(GlobalState * GLOBAL_STATE, float core_voltage)
+static esp_err_t vcore_set_voltage_unlocked(GlobalState * GLOBAL_STATE, float core_voltage)
 {
     ESP_LOGI(TAG, "Set ASIC voltage = %.3fV", core_voltage);
  
@@ -166,6 +196,21 @@ esp_err_t VCORE_set_voltage(GlobalState * GLOBAL_STATE, float core_voltage)
     }
 
     return ESP_OK;
+}
+
+esp_err_t VCORE_set_voltage(GlobalState *state, float voltage)
+{
+    VCORE_control_lock();
+    if (voltage != 0.0f && startup_cooling_blocks_power(state)) {
+        VCORE_control_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+    voltage_tuning_voltage_changed();
+    // Invalidate even when the hardware write fails: a stop request must cancel tuning.
+    if (voltage == 0.0f) voltage_tuning_invalidate();
+    esp_err_t err = vcore_set_voltage_unlocked(state, voltage);
+    VCORE_control_unlock();
+    return err;
 }
 
 int16_t VCORE_get_voltage_mv(GlobalState * GLOBAL_STATE) 

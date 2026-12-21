@@ -19,7 +19,8 @@ int mqtt_client_init(const char *host,
                      uint8_t pub_topic_num,
                      const char *const *sub_topics,
                      uint8_t sub_topic_num,
-                     const char *ca_cert_pem)
+                     const char *ca_cert_pem,
+                     bool tls_verify_hostname)
 {
     (void)host;
     (void)port;
@@ -30,6 +31,7 @@ int mqtt_client_init(const char *host,
     (void)sub_topics;
     (void)sub_topic_num;
     (void)ca_cert_pem;
+    (void)tls_verify_hostname;
     return -1;
 }
 

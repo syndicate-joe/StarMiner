@@ -11,6 +11,7 @@ typedef enum {
 // CTF2301B register definitions (compatibility mode)
 #define CTF2301B_REG_CHIP_ID   0xFE
 #define CTF2301B_REG_MFG_ID    0xFF
+#define CTF2301B_LOCAL_TEMP_LSB 0x15
 #define CTF2301B_REG_BETA     0x30
 #define CTF2301B_REG_NC       0x34
 #define CTF2301B_REG_ENHANCED_CONFIG 0x45
@@ -188,6 +189,8 @@ uint16_t EMC2101_get_fan_speed(void);
 esp_err_t EMC2101_init(int temp_offset_param);
 float EMC2101_get_external_temp(void);
 float EMC2101_get_internal_temp(void);
+// Raw local die temperature in Celsius, or NAN if unavailable. No ASIC offset.
+float EMC2101_get_ambient_temp(void);
 esp_err_t EMC2101_set_ideality_factor(uint8_t);
 esp_err_t EMC2101_set_beta_compensation(uint8_t);
 #endif /* EMC2101_H_ */

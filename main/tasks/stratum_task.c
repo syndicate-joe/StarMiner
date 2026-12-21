@@ -704,6 +704,11 @@ void stratum_task(void * pvParameters)
             if (stratum_api_v1_message.method == MINING_NOTIFY) {
                 stratum_api_v1_message.mining_notification->is_other_coin = connection_is_other_coin;
                 GLOBAL_STATE->SYSTEM_MODULE.work_received++;
+                SelfTestModule *self_test = &GLOBAL_STATE->SELF_TEST_MODULE;
+                if (self_test->is_active && !self_test->is_pt && !self_test->is_offline &&
+                    !self_test->is_finished && self_test->online_job_count < UINT32_MAX) {
+                    self_test->online_job_count++;
+                }
                 SYSTEM_notify_new_ntime(GLOBAL_STATE, stratum_api_v1_message.mining_notification->ntime);
                 if (stratum_api_v1_message.should_abandon_work &&
                     (GLOBAL_STATE->stratum_queue.count > 0 || GLOBAL_STATE->ASIC_jobs_queue.count > 0)) {

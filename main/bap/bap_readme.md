@@ -136,6 +136,12 @@ Device: $BAP,ACK,hashrate,unsubscribed*5F\r\n
 ```
 
 ### Setting ASIC Frequency
+
+Accepts a finite numeric frequency from 1 to 65535 MHz, including decimals.
+The range preserves the configuration format; it is not a hardware operating
+rating. Web dropdown options (including the 925 MHz maximum for 601a-5) do not
+restrict this command. Malformed, non-finite and overflowing values are rejected.
+
 ```
 Host:   $BAP,SET,frequency,500.0*4A\r\n
 Device: $BAP,ACK,frequency,500.0*5B\r\n

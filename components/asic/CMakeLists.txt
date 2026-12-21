@@ -16,6 +16,7 @@ INCLUDE_DIRS
 
 REQUIRES 
     "freertos"
+    "esp_timer"
     "driver"
     "stratum"
     "tcp_transport"

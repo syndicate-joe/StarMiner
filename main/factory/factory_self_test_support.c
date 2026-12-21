@@ -16,7 +16,6 @@
 #include "vcore.h"
 
 #define CORE_VOLTAGE_TARGET_MIN 1000
-#define CORE_VOLTAGE_TARGET_MAX 1300
 #define FACTORY_SELF_TEST_MERKLE_COUNT 13
 static const char *TAG = "factory_self_test";
 
@@ -51,7 +50,7 @@ static bool parse_fan_curve_csv(const char *curve_csv, uint16_t *out_curve, size
 
         char *end_ptr = NULL;
         unsigned long rpm = strtoul(cursor, &end_ptr, 10);
-        if (end_ptr == cursor || rpm == 0 || rpm > UINT16_MAX) {
+        if (end_ptr == cursor || *cursor == '-' || rpm > UINT16_MAX) {
             return false;
         }
 
@@ -370,6 +369,32 @@ esp_err_t factory_self_test_run_fan_sense_detail(GlobalState *state,
         return ESP_FAIL;
     }
 
+    /* Zero in either bound disables the point before PWM changes or sampling. */
+    size_t active_count = 0;
+    for (size_t i = 0; i < fan_duty_point_count; i++) {
+        size_t curve_index = (size_t)(fan_duty_points[i] / 10U - 1U);
+        if (curve_index < fan_curve_size &&
+            (fan_curve_min_rpm[curve_index] == 0 || fan_curve_max_rpm[curve_index] == 0)) {
+            ESP_LOGI(TAG, "FAN curve point skipped: duty=%u%%, zero min/max", fan_duty_points[i]);
+            continue;
+        }
+        fan_duty_points[active_count++] = fan_duty_points[i];
+    }
+    fan_duty_point_count = active_count;
+    if (fan_duty_point_count == 0) {
+        ESP_LOGI(TAG, "FAN duty curve test skipped: all selected points disabled");
+        if (rpm != NULL) {
+            *rpm = 0;
+        }
+        if (out_point_count != NULL) {
+            *out_point_count = 0;
+        }
+        if (out_err_index != NULL) {
+            *out_err_index = -1;
+        }
+        return ESP_OK;
+    }
+
     ESP_LOGI(TAG, "FAN duty curve test start");
     ESP_LOGI(TAG,
              "FAN curve target selected: board=%s, points=%u",
@@ -552,7 +577,7 @@ esp_err_t factory_self_test_run_core_voltage(GlobalState *state)
     uint16_t core_voltage = VCORE_get_voltage_mv(state);
 
     ESP_LOGI(TAG, "Voltage: %u mV", core_voltage);
-    if (core_voltage > CORE_VOLTAGE_TARGET_MIN && core_voltage < CORE_VOLTAGE_TARGET_MAX) {
+    if (core_voltage > CORE_VOLTAGE_TARGET_MIN && core_voltage <= FACTORY_TEST_CORE_VOLTAGE_MAX_MV) {
         return ESP_OK;
     }
 
@@ -562,19 +587,13 @@ esp_err_t factory_self_test_run_core_voltage(GlobalState *state)
 
 uint16_t factory_self_test_get_initial_voltage_mv(GlobalState *state)
 {
-    DeviceOperatingConfig device_cfg;
-    FinalTestConfig final_cfg;
+    FactoryPtConfig pt_cfg;
     uint16_t initial_voltage = 0;
 
     (void)state;
-    memset(&device_cfg, 0, sizeof(device_cfg));
-    memset(&final_cfg, 0, sizeof(final_cfg));
-    factory_settings_load_device_operating(&device_cfg);
-    if (factory_settings_load_final(&final_cfg) == ESP_OK) {
-        initial_voltage = final_cfg.voltage_mv;
-    }
-    if (initial_voltage == 0) {
-        initial_voltage = device_cfg.asic_voltage_mv;
+    memset(&pt_cfg, 0, sizeof(pt_cfg));
+    if (factory_settings_load_pt(&pt_cfg) == ESP_OK) {
+        initial_voltage = pt_cfg.voltage_mv;
     }
 
     return initial_voltage;
@@ -586,8 +605,10 @@ void factory_self_test_log_pt_config(void)
 
     memset(&pt_cfg, 0, sizeof(pt_cfg));
     factory_settings_load_pt(&pt_cfg);
+    ESP_LOGI(TAG, "Factory PT frequency/voltage: %.2f MHz / %u mV", pt_cfg.freq_mhz, pt_cfg.voltage_mv);
     ESP_LOGI(TAG, "Factory PT fan range: %u - %u RPM", pt_cfg.fan_min_rpm, pt_cfg.fan_max_rpm);
     ESP_LOGI(TAG, "Factory PT power range: %u - %u W", pt_cfg.power_min_w, pt_cfg.power_max_w);
+    ESP_LOGI(TAG, "Factory PT ASIC temperature max: %u C", pt_cfg.temp_max_c);
 }
 
 void factory_self_test_prepare_asic_job(bm_job *job)
@@ -683,7 +704,7 @@ void factory_self_test_free_asic_buffers(GlobalState *state)
     }
 }
 
-float factory_self_test_expected_hashrate_ghs(const GlobalState *state)
+float factory_self_test_expected_hashrate_ghs(const GlobalState *state, uint16_t min_percent)
 {
     if (state == NULL) {
         return 0.0f;
@@ -691,36 +712,33 @@ float factory_self_test_expected_hashrate_ghs(const GlobalState *state)
 
     return state->POWER_MANAGEMENT_MODULE.frequency_value
            * state->DEVICE_CONFIG.family.asic.small_core_count
-           * state->DEVICE_CONFIG.family.asic.hashrate_test_percentage_target
            * state->DEVICE_CONFIG.family.asic_count
+           * (min_percent / 100.0f)
            / 1000.0f;
 }
 
-float factory_self_test_measure_hashrate_ghs(GlobalState *state, bm_job *job, uint32_t duration_ms, uint32_t difficulty_step)
+float factory_self_test_measure_hashrate_ghs(GlobalState *state, uint32_t duration_ms, uint32_t difficulty_step)
 {
     uint32_t start_ms;
     uint32_t elapsed_ms = 0;
     uint32_t counter = 0;
     float hashrate = 0.0f;
 
-    if (state == NULL || job == NULL || duration_ms == 0 || difficulty_step == 0) {
+    if (state == NULL || duration_ms == 0 || difficulty_step == 0) {
         return 0.0f;
     }
 
     start_ms = esp_timer_get_time() / 1000;
     while (elapsed_ms < duration_ms) {
-        task_result *asic_result = ASIC_process_work(state);
-        if (asic_result != NULL) {
-            double nonce_diff = test_nonce_value(job, asic_result->nonce, asic_result->rolled_version);
+        if (ASIC_process_work(state) != NULL) {
             counter += difficulty_step;
             hashrate = hashCounterToGhs(elapsed_ms, counter);
-
-            ESP_LOGI(TAG, "Nonce %lu Nonce difficulty %.32f.", asic_result->nonce, nonce_diff);
-            ESP_LOGI(TAG, "%f Gh/s  , duration %dms", hashrate, elapsed_ms);
         }
         elapsed_ms = (esp_timer_get_time() / 1000) - start_ms;
     }
 
+    ESP_LOGI(TAG, "PT hashrate sample: %lu responses in %lu ms, %.2f Gh/s",
+             (unsigned long)(counter / difficulty_step), (unsigned long)elapsed_ms, hashrate);
     return hashrate;
 }
 
@@ -740,14 +758,29 @@ void factory_self_test_prepare_fail_ui(GlobalState *state, bool is_factory_test)
         return;
     }
 
-    state->SELF_TEST_UI_MODULE.result = "SELF-TEST FAIL";
+    SelfTestUiModule *self_test_ui = &state->SELF_TEST_UI_MODULE;
+    bool ui_locked = self_test_ui_text_lock(self_test_ui, pdMS_TO_TICKS(SELF_TEST_UI_LOCK_TIMEOUT_MS));
+    if (ui_locked) {
+        self_test_ui->result = "SELF-TEST FAIL";
+    } else {
+        ESP_LOGW(TAG, "Self-test UI text lock timeout; FAIL text unchanged");
+    }
+
     if (is_factory_test) {
         ESP_LOGI(TAG, "SELF-TEST FAIL! -- Hold BOOT button for 2 seconds to cancel self-test, or press RESET to run self-test again.");
-        state->SELF_TEST_UI_MODULE.finished = "Hold BOOT button for 2 seconds to cancel self-test, or press RESET to run self-test again.";
+        if (ui_locked) {
+            self_test_ui->finished = "Hold BOOT button for 2 seconds to cancel self-test, or press RESET to run self-test again.";
+        }
         state->SELF_TEST_MODULE.is_finished = true;
     } else {
         ESP_LOGI(TAG, "SELF-TEST FAIL -- Press RESET button to restart.");
-        state->SELF_TEST_UI_MODULE.finished = "Press RESET button to restart.";
+        if (ui_locked) {
+            self_test_ui->finished = "Press RESET button to restart.";
+        }
+    }
+
+    if (ui_locked) {
+        self_test_ui_text_unlock(self_test_ui);
     }
 }
 

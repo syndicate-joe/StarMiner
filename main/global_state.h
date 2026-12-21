@@ -3,6 +3,8 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "asic_task.h"
 #include "common.h"
 #include "power_management_task.h"
@@ -20,6 +22,7 @@
 #define HISTORY_LENGTH 100
 #define DIFF_STRING_SIZE 10
 #define FINAL_TEST_POOL_URL_SIZE 128
+#define FINAL_TEST_MAX_HASH_DOMAINS 4
 
 typedef struct {
     char message[64];
@@ -69,9 +72,10 @@ typedef struct
     int8_t wifi_rssi_dbm;
     bool control_enable;
     bool sleep_mode_active;
-    int identify_mode_time_ms;
+    bool manual_power_restart_pending;
+    int64_t identify_deadline_us;
     int sleep_fan_fullspeed_time_ms;
-    LedStatus led_status;
+    LedStatus base_led_status;
     char * pool_url;
     char * fallback_pool_url;
     uint16_t pool_port;
@@ -135,9 +139,14 @@ typedef struct {
 typedef struct
 {
     bool valid;
+    bool is_offline;
     uint32_t aging_elapsed_seconds;
+    uint32_t voltage_tuning_status;
     float current_hashrate;
+    float hashrate_1m;
     float hashrate_average;
+    uint8_t hash_domain_count;
+    float domain_hashrates[FINAL_TEST_MAX_HASH_DOMAINS];
     float frequency_mhz;
     int16_t core_voltage_mv;
     float power_w;
@@ -149,13 +158,18 @@ typedef struct
     uint32_t dns_fail_count;
     bool pool_connected;
     uint32_t pool_error_count;
-    uint64_t jobs;
+    uint64_t work_count;
     bool using_fallback;
     char pool_url[FINAL_TEST_POOL_URL_SIZE];
     uint16_t pool_port;
     uint32_t pool_switch_count;
+    uint32_t wifi_offline;
+    uint32_t wifi_retries;
     float chip_temp_c;
     float vr_temp_c;
+    bool fan_auto;
+    float pid_temp_target_c;
+    uint16_t manual_fan_percent;
     float fan_percent;
     uint16_t fan_rpm;
     FinalTestPowerStatus power_status;
@@ -164,6 +178,8 @@ typedef struct
 typedef struct
 {
     bool is_pt;
+    bool is_offline;
+    bool aging_ready;
     bool is_active;
     bool is_success;
     bool is_confirm;
@@ -178,8 +194,9 @@ typedef struct
     uint16_t temp_error_count;
     uint16_t error_percentage_error_count;
     uint16_t power_error_count;
-    uint16_t error_code;
-    uint16_t pending_error_code;
+    uint16_t fan_error_count;
+    uint32_t error_code;
+    uint32_t pending_error_code;
     uint16_t temp_target_err_count;
     float power_min;
     float power_max;
@@ -191,9 +208,21 @@ typedef struct
     uint16_t error_percentage_target_err_count;
     float error_percentage_hashrate_min;
     uint16_t power_target_err_count;
+    uint16_t fan_rpm_min;
+    uint16_t fan_rpm_max;
+    uint16_t fan_target_err_count;
     uint16_t pool_detect_timeout_s;
+    uint16_t wifi_disconnect_timeout_s;
     uint16_t target_temp_c;
+    bool temp_history_enabled;
+    bool ft2_self_judgment;
+    uint16_t temp_history_interval_s;
+    uint16_t startup_prepare_s;
+    uint32_t wifi_offline;
+    uint32_t wifi_retries;
     uint32_t aging_elapsed_seconds;
+    // RAM-only online-aging job count; survives pool reconnects and failover.
+    uint32_t online_job_count;
     float last_power;
     float last_ghs;
     bool stop_prepared;
@@ -206,7 +235,24 @@ typedef struct
     char *message;
     char *result;
     char *finished;
+    SemaphoreHandle_t text_mutex;
+    StaticSemaphore_t text_mutex_storage;
 } SelfTestUiModule;
+
+#define SELF_TEST_UI_LOCK_TIMEOUT_MS 1000U
+
+static inline bool self_test_ui_text_lock(SelfTestUiModule *ui, TickType_t timeout_ticks)
+{
+    return ui != NULL && ui->text_mutex != NULL &&
+           xSemaphoreTake(ui->text_mutex, timeout_ticks) == pdTRUE;
+}
+
+static inline void self_test_ui_text_unlock(SelfTestUiModule *ui)
+{
+    if (ui != NULL && ui->text_mutex != NULL) {
+        xSemaphoreGive(ui->text_mutex);
+    }
+}
 
 typedef struct
 {
@@ -249,5 +295,7 @@ typedef struct
     uint64_t network_nonce_diff;
     char network_diff_string[DIFF_STRING_SIZE];
 } GlobalState;
+
+void POWER_MANAGEMENT_get_active_settings(const GlobalState *state, float *frequency, uint16_t *voltage);
 
 #endif /* GLOBAL_STATE_H_ */

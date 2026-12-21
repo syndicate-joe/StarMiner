@@ -64,14 +64,6 @@ menu "Bitaxe Configuration"
         help
             The BM1397 hash frequency
 
-    config FACTORY_USB_SERIAL_ENABLED
-        bool "Enable factory USB serial on normal boot"
-        default n
-        help
-            When enabled, the USB serial/JTAG factory command channel is initialized
-            during normal boot. Disable this to keep the factory serial channel closed
-            unless the device explicitly enters self-test/production-test flow.
-
     config EFUSE_BACKFILL_ONLY
         bool "Boot into eFuse backfill-only recovery mode"
         default n
@@ -94,7 +86,6 @@ menu "Bitaxe Configuration"
 
     config TPS546_DEBUG_SNAPSHOTS
         bool "Enable full TPS546 register snapshots"
-        default y if LOG_DEFAULT_LEVEL_INFO || LOG_DEFAULT_LEVEL_DEBUG || LOG_DEFAULT_LEVEL_VERBOSE
         default n
         help
             Capture full TPS546 register snapshots around initialization,

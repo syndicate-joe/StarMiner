@@ -9,6 +9,7 @@
 #include "string.h"
 
 #include "asic.h"
+#include "voltage_tuning.h"
 
 static const char *TAG = "create_jobs_task";
 
@@ -47,15 +48,15 @@ void create_jobs_task(void *pvParameters)
             GLOBAL_STATE->new_set_mining_difficulty_msg = false;
         }
 
-        if (GLOBAL_STATE->new_stratum_version_rolling_msg && GLOBAL_STATE->ASIC_initalized) {
-            ESP_LOGI(TAG, "Set chip version rolls %i", (int)(GLOBAL_STATE->version_mask >> 13));
-            ASIC_set_version_mask(GLOBAL_STATE, GLOBAL_STATE->version_mask);
-            GLOBAL_STATE->new_stratum_version_rolling_msg = false;
-        }
-
         uint64_t extranonce_2 = 0;
         while (GLOBAL_STATE->stratum_queue.count < 1 && GLOBAL_STATE->abandon_work == 0)
         {
+            if (GLOBAL_STATE->new_stratum_version_rolling_msg && GLOBAL_STATE->ASIC_initalized &&
+                voltage_tuning_ready(GLOBAL_STATE)) {
+                ESP_LOGI(TAG, "Set chip version rolls %i", (int)(GLOBAL_STATE->version_mask >> 13));
+                if (ASIC_set_version_mask(GLOBAL_STATE, GLOBAL_STATE->version_mask))
+                    GLOBAL_STATE->new_stratum_version_rolling_msg = false;
+            }
             if (should_generate_more_work(GLOBAL_STATE))
             {
                 generate_work(GLOBAL_STATE, mining_notification, extranonce_2, difficulty);
@@ -83,7 +84,7 @@ void create_jobs_task(void *pvParameters)
 
 static bool should_generate_more_work(GlobalState *GLOBAL_STATE)
 {
-    return GLOBAL_STATE->ASIC_jobs_queue.count < QUEUE_LOW_WATER_MARK;
+    return voltage_tuning_ready(GLOBAL_STATE) && GLOBAL_STATE->ASIC_jobs_queue.count < QUEUE_LOW_WATER_MARK;
 }
 
 static void generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification, uint64_t extranonce_2, uint32_t difficulty)
@@ -100,7 +101,7 @@ static void generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification
     uint8_t merkle_root[32];
     calculate_merkle_root_hash(coinbase_tx_hash, (uint8_t(*)[32])notification->merkle_branches, notification->n_merkle_branches, merkle_root);
 
-    bm_job *queued_next_job = malloc(sizeof(bm_job));
+    bm_job *queued_next_job = bm_job_alloc();
 
     if (queued_next_job == NULL) {
         ESP_LOGE(TAG, "Failed to allocate memory for new job");
@@ -109,8 +110,11 @@ static void generate_work(GlobalState *GLOBAL_STATE, mining_notify *notification
 
     construct_bm_job(notification, merkle_root, GLOBAL_STATE->version_mask, difficulty, queued_next_job);
 
-    queued_next_job->extranonce2 = strdup(extranonce_2_str);
-    queued_next_job->jobid = strdup(notification->job_id);
+    if (!bm_job_set_identifiers(queued_next_job, notification->job_id, extranonce_2_str)) {
+        free_bm_job(queued_next_job);
+        ESP_LOGE(TAG, "Failed to allocate job identifiers");
+        return;
+    }
     queued_next_job->version_mask = GLOBAL_STATE->version_mask;
 
     queue_enqueue(&GLOBAL_STATE->ASIC_jobs_queue, queued_next_job);

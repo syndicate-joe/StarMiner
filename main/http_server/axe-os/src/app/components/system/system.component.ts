@@ -7,6 +7,7 @@ import { LoadingService } from 'src/app/services/loading.service';
 import { DateAgoPipe } from 'src/app/pipes/date-ago.pipe';
 import { ByteSuffixPipe } from 'src/app/pipes/byte-suffix.pipe';
 import { IRuntimeErrorCode, ISystemInfo } from 'src/models/ISystemInfo';
+import { isRuntimeFaultCode } from 'src/models/runtime-error-display';
 import { ISystemASIC } from 'src/models/ISystemASIC';
 import { INetworkDiagnostics } from 'src/models/INetworkDiagnostics';
 
@@ -104,6 +105,7 @@ export class SystemComponent implements OnInit, OnDestroy {
       { label: 'ASIC Type', value: (data.asic.asicCount > 1 ? data.asic.asicCount + 'x ' : ' ') + data.asic.ASICModel, class: 'pb-3' },
       { label: 'Uptime', value: DateAgoPipe.transform(data.info.uptimeSeconds) },
       { label: 'Reset Reason', value: data.info.resetReason, class: 'pb-3' },
+      { label: 'Voltage Tuning Stage', value: this.getVoltageTuningStage(data.info.vtStage), class: 'pb-3' },
       { label: 'Wi-Fi SSID', value: data.info.ssid, isSensitiveData: true },
       { label: 'Wi-Fi Status', value: data.info.wifiStatus },
       { label: 'Wi-Fi RSSI', value: data.info.wifiRSSI + ' dBm', valueClass: this.getWifiRssiColor(data.info.wifiRSSI), tooltip: this.getWifiRssiTooltip(data.info.wifiRSSI) },
@@ -114,9 +116,19 @@ export class SystemComponent implements OnInit, OnDestroy {
       { label: '• Internal', value: ByteSuffixPipe.transform(data.info.freeHeapInternal)},
       { label: '• Spiram', value: ByteSuffixPipe.transform(data.info.freeHeapSpiram), class: 'pb-3' },
       { label: 'Firmware Version', value: data.info.version },
-      { label: 'AxeOS Version', value: data.info.axeOSVersion },
+      { label: 'AxeOS Version', value: data.info.webVersion },
       { label: 'ESP-IDF Version', value: data.info.idfVersion },
     ];
+  }
+
+  getVoltageTuningStage(stage: ISystemInfo['vtStage']): string {
+    switch (stage) {
+      case 0: return 'Not active';
+      case 1: return 'Screening';
+      case 2: return 'Evaluation';
+      case 3: return 'Monitoring';
+      default: return '--';
+    }
   }
 
   getServerStatusLabel(status: number): string {
@@ -160,16 +172,14 @@ export class SystemComponent implements OnInit, OnDestroy {
 
   getRuntimeErrorRows(info: ISystemInfo): RuntimeErrorRow[] {
     const errors = info['error-code'] || [];
-
     return errors.map((error: IRuntimeErrorCode) => {
       const code = Object.keys(error).find((key) => key !== 'reason') || '';
-
       return {
         time: code ? error[code] : '',
         code,
         reason: error.reason || '-',
       };
-    }).filter((row) => row.code);
+    }).filter((row) => isRuntimeFaultCode(row.code));
   }
 
   identifyDevice(): void {

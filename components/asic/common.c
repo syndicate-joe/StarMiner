@@ -4,6 +4,7 @@
 #include "common.h"
 #include "serial.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "crc.h"
 
 #define PREAMBLE 0xAA55
@@ -41,7 +42,12 @@ int count_asic_chips(uint16_t asic_count, uint16_t chip_id, int chip_id_response
     uint8_t buffer[11] = {0};
 
     int chip_counter = 0;
+    int64_t deadline = esp_timer_get_time() + (3000LL + 1000LL * asic_count) * 1000;
     while (true) {
+        if (esp_timer_get_time() >= deadline) {
+            ESP_LOGE(TAG, "CHIP_ID discovery timed out");
+            return 0;
+        }
         int received = SERIAL_rx(buffer, chip_id_response_length, 1000);
         if (received == 0) break;
 

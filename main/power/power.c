@@ -3,6 +3,26 @@
 #include "DS4432U.h"
 
 #include "power.h"
+#include "device_config.h"
+#include <string.h>
+
+static bool is_v5_tps(const GlobalState *state)
+{
+    const DeviceConfig *config = &state->DEVICE_CONFIG;
+    return config->TPS546 && config->family.id == GAMMA_V2 &&
+           config->board_version && strcmp(config->board_version, "601a") == 0 &&
+           config->hw_ver_detect && device_config_is_hw_version_v5();
+}
+
+float Power_get_vreg_temp_limit(const GlobalState *state)
+{
+    return is_v5_tps(state) ? 125.0f : 105.0f;
+}
+
+float Power_get_vreg_temp_warn_limit(const GlobalState *state)
+{
+    return is_v5_tps(state) ? 105.0f : 90.0f;
+}
 
 float Power_get_current(GlobalState * GLOBAL_STATE)
 {

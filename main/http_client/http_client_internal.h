@@ -11,6 +11,7 @@
 #include "esp_log.h"
 #include "global_state.h"
 #include "http_client.h"
+#include "mqtt/mqtt_client.h"
 
 #define LOG_HTTP_TAG "http_client"
 #define LOG_HTTP_INFO(fmt, ...)  ESP_LOGI(LOG_HTTP_TAG, fmt, ##__VA_ARGS__)

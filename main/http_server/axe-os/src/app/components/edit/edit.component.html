@@ -1,4 +1,4 @@
-<form *ngIf="form" [formGroup]="form">
+<form *ngIf="form" [formGroup]="form" (ngSubmit)="form.dirty && updateSystem()">
     <div class="card">
         <p-message *ngIf="settingsUnlocked" severity="warn" styleClass="w-full mb-3 py-4 border-round-xl"
             text="Custom settings can cause damage & system instability. Only modify these settings if you understand the risks of running outside designed parameters.">
@@ -6,13 +6,23 @@
 
         <div class="field grid p-fluid">
             <ng-container *ngIf="settingsUnlocked">
-                <label for="frequency" class="col-12 md:col-2 md:m-0">Frequency</label>
+                <div class="col-12 md:col-2 md:m-0 flex align-items-center gap-2">
+                    <label for="frequency">Frequency</label>
+                    <button *ngIf="form.get('voltageTuningEnabled')?.value === true" pButton type="button"
+                        label="List" class="p-button-outlined p-button-sm px-2 py-1 w-auto flex-shrink-0 voltage-points-list"
+                        (click)="openVoltagePoints($event)" aria-label="List saved voltage points"></button>
+                </div>
                 <div class="col-12 md:col-10">
                     <input pInputText id="frequency" formControlName="frequency" type="number" />
                 </div>
             </ng-container>
             <ng-container *ngIf="!settingsUnlocked">
-                <label (click)="frequencyDropdown.show()" class="col-12 md:col-2 md:m-0 hover-next-input">Frequency</label>
+                <div class="col-12 md:col-2 md:m-0 flex align-items-center gap-2">
+                    <label (click)="frequencyDropdown.show()" class="hover-next-input">Frequency</label>
+                    <button *ngIf="form.get('voltageTuningEnabled')?.value === true" pButton type="button"
+                        label="List" class="p-button-outlined p-button-sm px-2 py-1 w-auto flex-shrink-0 voltage-points-list"
+                        (click)="openVoltagePoints($event)" aria-label="List saved voltage points"></button>
+                </div>
                 <div class="col-12 md:col-10">
                     <p-dropdown
                         [options]="dropdownFrequency"
@@ -25,15 +35,86 @@
             </ng-container>
         </div>
 
-        <div class="field grid p-fluid">
+        <div *ngIf="form.contains('voltageTuningEnabled')" class="field-checkbox grid my-2">
+            <div class="col-1 md:col-10 md:flex-order-2">
+                <p-checkbox formControlName="voltageTuningEnabled" inputId="voltageTuningEnabled" [binary]="true"></p-checkbox>
+            </div>
+            <label for="voltageTuningEnabled" class="col-11 m-0 pl-3 md:col-2 md:flex-order-1 md:p-2">Automatic Voltage Tuning</label>
+        </div>
+
+        <div *ngIf="form.get('vtTargetTemp') && form.get('voltageTuningEnabled')?.value === true" class="grid p-fluid my-2">
+            <label class="hidden md:flex md:col-2 md:m-0 hover-next-input">Tuning Target Temperature</label>
+            <div class="col-12 md:col-10">
+                <label class="block mb-1">
+                    <span class="md:hidden mr-1">Tuning Target Temperature:</span>{{form.controls['vtTargetTemp'].value}} °C
+                </label>
+                <p-slider [min]="tuningTargetTempMin" [max]="tuningTargetTempMax" [step]="1"
+                    ariaLabel="Tuning Target Temperature (°C)" formControlName="vtTargetTemp"></p-slider>
+            </div>
+        </div>
+
+        <ng-container *ngIf="form.contains('vtSearchDirection') && form.get('voltageTuningEnabled')?.value === true">
+            <div class="field grid p-fluid">
+                <label for="vtSearchDirection" class="col-12 md:col-2 md:m-0">Initial Search Direction</label>
+                <div class="col-12 md:col-10">
+                    <select id="vtSearchDirection" class="p-inputtext" formControlName="vtSearchDirection">
+                        <option value="down">Down</option>
+                        <option value="up">Up</option>
+                    </select>
+                </div>
+            </div>
+            <div class="field grid p-fluid">
+                <label for="vtMaxVoltageMv" class="col-12 md:col-2 md:m-0">Search Max Voltage (mV)</label>
+                <div class="col-12 md:col-10">
+                    <input *ngIf="settingsUnlocked" pInputText id="vtMaxVoltageMv" formControlName="vtMaxVoltageMv"
+                        type="number" step="1" [attr.min]="tuningVoltageMinMv" [attr.max]="tuningVoltageMaxMv" />
+                    <p-dropdown *ngIf="!settingsUnlocked" inputId="vtMaxVoltageMv" formControlName="vtMaxVoltageMv"
+                        [options]="dropdownTuningMaxVoltage" optionLabel="name" optionValue="value"></p-dropdown>
+                    <small *ngIf="form.get('vtMaxVoltageMv')?.invalid" class="p-error">
+                        Enter a whole number from {{ tuningVoltageMinMv }} to {{ tuningVoltageMaxMv }} mV.
+                    </small>
+                </div>
+            </div>
+            <div class="field grid p-fluid">
+                <label for="vtMinVoltageMv" class="col-12 md:col-2 md:m-0">Search Min Voltage (mV)</label>
+                <div class="col-12 md:col-10">
+                    <input *ngIf="settingsUnlocked" pInputText id="vtMinVoltageMv" formControlName="vtMinVoltageMv"
+                        type="number" step="1" [attr.min]="tuningVoltageMinMv" [attr.max]="tuningVoltageMaxMv" />
+                    <p-dropdown *ngIf="!settingsUnlocked" inputId="vtMinVoltageMv" formControlName="vtMinVoltageMv"
+                        [options]="dropdownTuningMinVoltage" optionLabel="name" optionValue="value"></p-dropdown>
+                    <small *ngIf="form.get('vtMinVoltageMv')?.invalid" class="p-error">
+                        Enter a whole number from {{ tuningVoltageMinMv }} to {{ tuningVoltageMaxMv }} mV.
+                    </small>
+                    <small *ngIf="form.hasError('voltageTuningRange') &&
+                        form.get('vtMinVoltageMv')?.valid && form.get('vtMaxVoltageMv')?.valid" class="p-error">
+                        Search Min Voltage must be below Search Max Voltage.
+                    </small>
+                </div>
+            </div>
+        </ng-container>
+
+        <div class="field grid p-fluid"
+             *ngIf="!form.contains('vtMaxVoltageMv') || form.get('voltageTuningEnabled')?.value !== true">
             <ng-container *ngIf="settingsUnlocked">
-                <label for="coreVoltage" class="col-12 md:col-2 md:m-0">Core Voltage</label>
+                <label for="coreVoltage" class="col-12 md:col-2 md:m-0">
+                    {{ coreVoltageLabel }}
+                    <i *ngIf="form.get('voltageTuningEnabled')?.value !== false" class="pi pi-question-circle ml-1" style="cursor: help"
+                        [pTooltip]="coreVoltageTooltip"
+                        tooltipPosition="top" aria-label="Core voltage information"
+                        (click)="$event.stopPropagation()"></i>
+                </label>
                 <div class="col-12 md:col-10">
                     <input pInputText id="coreVoltage" formControlName="coreVoltage" type="number" />
                 </div>
             </ng-container>
             <ng-container *ngIf="!settingsUnlocked">
-                <label (click)="voltageDropdown.show()" class="col-12 md:col-2 md:m-0 hover-next-input">Core Voltage</label>
+                <label (click)="voltageDropdown.show()" class="col-12 md:col-2 md:m-0 hover-next-input">
+                    {{ coreVoltageLabel }}
+                    <i *ngIf="form.get('voltageTuningEnabled')?.value !== false" class="pi pi-question-circle ml-1" style="cursor: help"
+                        [pTooltip]="coreVoltageTooltip"
+                        tooltipPosition="top" aria-label="Core voltage information"
+                        (click)="$event.stopPropagation()"></i>
+                </label>
                 <div class="col-12 md:col-10">
                     <p-dropdown
                         [options]="dropdownVoltage"
@@ -56,14 +137,14 @@
             </small>
         </div>
 
-        <div class="field-checkbox grid my-2">
+        <div *ngIf="!tuningControlsFan" class="field-checkbox grid my-2">
             <div class="col-1 md:col-10 md:flex-order-2">
                 <p-checkbox name="autofanspeed" formControlName="autofanspeed" inputId="autofanspeed" [binary]="true"></p-checkbox>
             </div>
             <label for="autofanspeed" class="col-11 m-0 pl-3 md:col-2 md:flex-order-1 md:p-2">Automatic Fan Control</label>
         </div>
 
-        <div *ngIf="form.controls['autofanspeed'].value" class="grid p-fluid my-2">
+        <div *ngIf="!tuningControlsFan && form.controls['autofanspeed'].value" class="grid p-fluid my-2">
             <label class="hidden md:flex md:col-2 md:m-0 hover-next-input">Target Temperature</label>
             <div class="col-12 md:col-10">
                 <label class="block mb-1">
@@ -73,7 +154,7 @@
             </div>
         </div>
 
-        <div *ngIf="form.controls['autofanspeed'].value" class="grid p-fluid">
+        <div *ngIf="!tuningControlsFan && form.controls['autofanspeed'].value" class="grid p-fluid">
             <label class="hidden md:flex md:col-2 md:m-0 hover-next-input">Minimum Fan Speed</label>
             <div class="col-12 md:col-10">
                 <label class="block mb-1">
@@ -83,7 +164,7 @@
             </div>
         </div>
 
-        <div *ngIf="!form.controls['autofanspeed'].value" class="grid p-fluid mt-2">
+        <div *ngIf="!tuningControlsFan && !form.controls['autofanspeed'].value" class="grid p-fluid mt-2">
             <label class="hidden md:flex md:col-2 md:m-0 hover-next-input">Fan Speed</label>
             <div class="col-12 md:col-10">
                 <label class="block mb-1">
@@ -169,12 +250,74 @@
     </div>
 
     <div class="flex mt-5 gap-3">
-        <button pButton [disabled]="!form.dirty || form.invalid" (click)="updateSystem()"
+        <button pButton type="submit" [disabled]="!form.dirty || form.invalid"
             class="btn btn-primary">Save</button>
 
-        <button pButton [disabled]="!savedChanges" (click)="restart()">Restart</button>
+        <button pButton type="button" [disabled]="!savedChanges" (click)="restart()">Restart</button>
 
-        <button *ngIf="settingsUnlocked" pButton pButton="p-button-danger" (click)="toggleOverclockMode(false)"
+        <button *ngIf="settingsUnlocked" pButton type="button" (click)="toggleOverclockMode(false)"
             class="p-button-danger" pTooltip="Return to safe preset values only">Disable Overclock Mode</button>
     </div>
 </form>
+
+<p-dialog #tuningSaveDialog [showHeader]="false" [visible]="!!pendingTuningSave" [modal]="true" appendTo="body"
+    [style]="{width: '26rem', maxWidth: '95vw'}" [contentStyle]="{paddingTop: '1.5rem'}"
+    (visibleChange)="!$event && cancelTuningSave()">
+    <ng-container *ngIf="pendingTuningSave as update">
+        <p [id]="tuningSaveDialog.ariaLabelledBy" class="mt-0">Saving clears the saved voltage point for {{ update.frequency }} MHz.
+            {{ update.voltageTuningEnabled ? 'Voltage screening will start again.' : 'Voltage screening will run when automatic tuning is enabled.' }}</p>
+        <div class="flex justify-content-end gap-3">
+            <button pButton type="button" class="tuning-action-button tuning-save-cancel" (click)="cancelTuningSave()">Cancel</button>
+            <button pButton type="button" class="btn btn-primary tuning-action-button tuning-save-confirm" (click)="confirmTuningSave()">Save</button>
+        </div>
+    </ng-container>
+</p-dialog>
+
+<p-dialog header="Saved Voltage Points" [(visible)]="voltagePointsVisible" [modal]="true" appendTo="body"
+    [style]="{width: '760px', maxWidth: '95vw'}" [closable]="!voltagePointsBusy" [closeOnEscape]="!voltagePointsBusy"
+    (onHide)="closeVoltagePoints()">
+    <div class="flex justify-content-between align-items-center gap-2 mb-3">
+        <span>{{voltagePoints.length}} / {{voltagePointsCapacity}} saved</span>
+        <button pButton type="button" class="tuning-action-button voltage-points-action"
+            [disabled]="voltagePointsLoading || voltagePointsBusy || !!voltagePointsError || !voltagePoints.length"
+            (click)="confirmClearVoltagePoints = true">Clear</button>
+    </div>
+    <div *ngIf="confirmClearVoltagePoints" class="surface-100 p-3 border-round mb-3" role="alert">
+        <p class="mt-0">Clear all saved voltage points?</p>
+        <div class="flex justify-content-end gap-3">
+            <button pButton type="button" class="tuning-action-button voltage-points-action"
+                [disabled]="voltagePointsBusy" (click)="confirmClearVoltagePoints = false">Cancel</button>
+            <button pButton type="button" class="tuning-action-button voltage-points-action"
+                [disabled]="voltagePointsBusy" (click)="clearVoltagePoints()">Clear all</button>
+        </div>
+    </div>
+    <p *ngIf="voltagePointsLoading" role="status">Loading saved voltage points...</p>
+    <p *ngIf="voltagePointsBusy" role="status">Updating saved voltage points...</p>
+    <div *ngIf="voltagePointsError" role="alert" class="mb-3">
+        <p class="p-error">{{voltagePointsError}}</p>
+        <button pButton type="button" class="tuning-action-button voltage-points-action"
+            [disabled]="voltagePointsBusy" (click)="refreshVoltagePoints()">Retry</button>
+    </div>
+    <p *ngIf="!voltagePointsLoading && !voltagePointsError && !voltagePoints.length">No saved voltage points.</p>
+    <div *ngIf="voltagePoints.length" style="overflow-x: auto">
+        <table class="w-full text-left" style="white-space: nowrap; border-collapse: collapse">
+            <thead><tr>
+                <th class="p-2">Frequency<br>(MHz)</th><th class="p-2">Initial Voltage<br>(mV)</th>
+                <th class="p-2">Search Min<br>(mV)</th><th class="p-2">Saved Limit<br>(mV)</th>
+                <th class="p-2">Baseline Hashrate<br>(GH/s)</th><th></th>
+            </tr></thead>
+            <tbody><tr *ngFor="let point of voltagePoints">
+                <td class="p-2">{{point.frequency_mhz | number:'1.0-2'}}</td>
+                <td class="p-2">{{point.voltage_mv}}</td><td class="p-2">{{point.floor_mv ?? '—'}}</td>
+                <td class="p-2">{{point.ceiling_mv}}</td>
+                <td class="p-2">{{point.baseline_ghs | number:'1.2-2'}}</td>
+                <td class="p-2 text-right"><button pButton type="button"
+                    class="tuning-action-button voltage-points-action" [disabled]="voltagePointsBusy || voltagePointsLoading || !!voltagePointsError"
+                    [attr.aria-label]="'Delete saved point at ' + point.frequency_mhz + ' MHz'"
+                    (click)="deleteVoltagePoint(point)">Delete</button></td>
+            </tr></tbody>
+        </table>
+    </div>
+    <p class="text-sm text-color-secondary mt-3 mb-0">Saved screening values do not change the current operating voltage.
+        New points may be saved when voltage screening completes.</p>
+</p-dialog>

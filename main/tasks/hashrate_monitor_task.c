@@ -8,15 +8,15 @@
 #include "common.h"
 #include "asic.h"
 #include "utils.h"
+#include "voltage_tuning.h"
 
 #define EPSILON 0.0001f
 
 #define HASHRATE_UNIT 0x100000uLL // Hashrate register unit (2^24 hashes)
 
-#define POLL_RATE 5000
-#define HASHRATE_1M_SIZE (60000 / POLL_RATE)  // 12
+#define HASHRATE_1M_SIZE (60000 / HASHRATE_MONITOR_POLL_RATE_MS)  // 12
 #define HASHRATE_10M_SIZE 10
-#define ERROR_PERCENTAGE_10M_SIZE (600000 / POLL_RATE)
+#define ERROR_PERCENTAGE_10M_SIZE (600000 / HASHRATE_MONITOR_POLL_RATE_MS)
 #define HASHRATE_1H_SIZE 6
 #define DIV_10M (HASHRATE_1M_SIZE)
 #define DIV_1H (HASHRATE_10M_SIZE * DIV_10M)
@@ -39,6 +39,87 @@ static float hashrate_1h_prev;
 static float hashrate_1h[HASHRATE_1H_SIZE];
 
 static const char *TAG = "hashrate_monitor";
+static portMUX_TYPE s_tuning_mux = portMUX_INITIALIZER_UNLOCKED;
+static HashrateTuningSample s_tuning_sample;
+static uint32_t s_primary_time, s_error_time;
+static bool s_reset_averages;
+static bool s_fast_poll;
+
+bool hashrate_monitor_tuning_sample(HashrateTuningSample *sample)
+{
+    portENTER_CRITICAL(&s_tuning_mux);
+    *sample = s_tuning_sample;
+    portEXIT_CRITICAL(&s_tuning_mux);
+    return sample->sequence != 0;
+}
+
+void hashrate_monitor_reset_averages(void)
+{
+    __atomic_store_n(&s_reset_averages, true, __ATOMIC_RELEASE);
+}
+
+bool hashrate_monitor_averages_reset_pending(void)
+{
+    return __atomic_load_n(&s_reset_averages, __ATOMIC_ACQUIRE);
+}
+
+static void publish_tuning_sample(GlobalState *state)
+{
+    HashrateMonitorModule *m = &state->HASHRATE_MONITOR_MODULE;
+    if (state->DEVICE_CONFIG.family.asic_count != 1) return;
+    measurement_t *primary = m->primary_measurement;
+    measurement_t *error = m->error_measurement;
+    // Detect discontinuities before pairing. A reset reply must invalidate the
+    // epoch even if the other register is missing and the next rate recovers.
+    bool primary_bad = primary->counter_valid && primary->time_ms != s_primary_time &&
+        (!isfinite(primary->hashrate) || primary->hashrate < 0 ||
+         primary->hashrate > state->POWER_MANAGEMENT_MODULE.expected_hashrate * 3);
+    // A large forward increase is valid error data. A backwards jump whose
+    // modular delta spans over half the counter is a reset, not a normal wrap.
+    uint32_t previous_error = error->value - error->delta;
+    bool error_reset = error->value < previous_error && error->delta > UINT32_MAX / 2U;
+    bool error_bad = error->counter_valid && error->time_ms != s_error_time &&
+        (!isfinite(error->hashrate) || error->hashrate < 0 || error_reset);
+    if (primary_bad || error_bad) {
+        if (primary_bad) s_primary_time = primary->time_ms;
+        if (error_bad) s_error_time = error->time_ms;
+        portENTER_CRITICAL(&s_tuning_mux);
+        s_tuning_sample.epoch++;
+        s_tuning_sample.sequence = 0;
+        portEXIT_CRITICAL(&s_tuning_mux);
+        return;
+    }
+    if (!primary->counter_valid || !error->counter_valid || primary->fast_poll != error->fast_poll ||
+        primary->time_ms == s_primary_time || error->time_ms == s_error_time) return;
+    // Only one complete, fresh hardware polling cycle may produce a sample.
+    uint32_t slop = primary->fast_poll ? 100U : 500U;
+    if ((uint32_t)(primary->time_ms - error->time_ms + slop) > 2 * slop) return;
+    s_primary_time = primary->time_ms;
+    s_error_time = error->time_ms;
+    uint32_t error_duration = error->time_ms - error->start_ms;
+    bool error_valid =
+        (uint32_t)(primary->start_ms - error->start_ms + slop) <= 2 * slop &&
+        error_duration >= (primary->fast_poll ? 250U : 4000U) &&
+        error_duration <= (primary->fast_poll ? 2000U : 10000U) &&
+        isfinite(error->hashrate) && error->hashrate >= 0;
+    portENTER_CRITICAL(&s_tuning_mux);
+    uint32_t poll_ms = primary->fast_poll ? HASHRATE_MONITOR_QUICK_POLL_MS : HASHRATE_MONITOR_POLL_RATE_MS;
+    if (s_tuning_sample.poll_ms != poll_ms) s_tuning_sample.epoch++;
+    s_tuning_sample.sequence++;
+    if (s_tuning_sample.sequence == 0) s_tuning_sample.sequence++;
+    s_tuning_sample.time_ms = primary->time_ms;
+    s_tuning_sample.start_ms = primary->start_ms;
+    s_tuning_sample.counter = primary->value;
+    s_tuning_sample.delta = primary->delta;
+    s_tuning_sample.poll_ms = poll_ms;
+    s_tuning_sample.hashrate = primary->hashrate;
+    s_tuning_sample.error_valid = error_valid;
+    s_tuning_sample.error_counter = error->value;
+    s_tuning_sample.error_delta = error->delta;
+    s_tuning_sample.error_time_ms = error->time_ms;
+    s_tuning_sample.error_start_ms = error->start_ms;
+    portEXIT_CRITICAL(&s_tuning_mux);
+}
 
 static float sum_hashrates(measurement_t * measurement, int asic_count)
 {
@@ -81,7 +162,15 @@ static float get_primary_hashrate(const GlobalState *GLOBAL_STATE,
     return 0.0f;
 }
 
-static float calculate_error_percentage(float current_hashrate, float error_hashrate)
+bool hashrate_monitor_counter_pair_valid(const measurement_t *primary, const measurement_t *error)
+{
+    const uint32_t slop = primary->fast_poll ? 100U : 500U;
+    return primary->counter_valid && error->counter_valid && primary->fast_poll == error->fast_poll &&
+           (uint32_t)(primary->start_ms - error->start_ms + slop) <= 2 * slop &&
+           (uint32_t)(primary->time_ms - error->time_ms + slop) <= 2 * slop;
+}
+
+float hashrate_monitor_error_percentage(float current_hashrate, float error_hashrate)
 {
     if (!isfinite(error_hashrate) || error_hashrate <= 0.0f) {
         return 0.0f;
@@ -119,6 +208,18 @@ static void clear_measurements(GlobalState * GLOBAL_STATE)
     memset(HASHRATE_MONITOR_MODULE->domain_measurements[0], 0, asic_count * hash_domains * sizeof(measurement_t));
     memset(HASHRATE_MONITOR_MODULE->error_measurement, 0, asic_count * sizeof(measurement_t));
     memset(HASHRATE_MONITOR_MODULE->nonce_total_90_measurement, 0, asic_count * sizeof(measurement_t));
+}
+
+// Caller has paused and drained both result processing and counter polling.
+void hashrate_monitor_rebase(void *context)
+{
+    GlobalState *state = context;
+    if (state->HASHRATE_MONITOR_MODULE.is_initialized) clear_measurements(state);
+    s_primary_time = s_error_time = 0;
+    portENTER_CRITICAL(&s_tuning_mux);
+    uint32_t epoch = s_tuning_sample.epoch + 1;
+    s_tuning_sample = (HashrateTuningSample){.epoch = epoch};
+    portEXIT_CRITICAL(&s_tuning_mux);
 }
 
 static void free_monitor_measurements(HashrateMonitorModule *HASHRATE_MONITOR_MODULE)
@@ -159,10 +260,16 @@ static void update_hashrate(measurement_t * measurement, uint32_t value)
 
 static void update_hash_counter(measurement_t * measurement, uint32_t value, uint32_t time_ms)
 {
+    bool fast = __atomic_load_n(&s_fast_poll, __ATOMIC_ACQUIRE);
+    if (measurement->fast_poll != fast) {
+        measurement->fast_poll = fast;
+        measurement->time_ms = 0;
+        measurement->counter_valid = false;
+    }
     uint32_t previous_time_ms = measurement->time_ms;
     if (previous_time_ms != 0) {
         uint32_t duration_ms = time_ms - previous_time_ms;
-        if (duration_ms < MIN_COUNTER_SAMPLE_MS) {
+        if (duration_ms < (fast ? 250U : MIN_COUNTER_SAMPLE_MS)) {
             ESP_LOGW(TAG, "Ignore hashrate counter sample: duration=%" PRIu32 "ms value=%" PRIu32 " prev=%" PRIu32,
                      duration_ms,
                      value,
@@ -171,7 +278,9 @@ static void update_hash_counter(measurement_t * measurement, uint32_t value, uin
         }
         uint32_t counter = value - measurement->value; // Compute counter difference, handling uint32_t wraparound
         measurement->delta = counter;
+        measurement->start_ms = previous_time_ms;
         measurement->hashrate = hashCounterToGhs(duration_ms, counter);
+        measurement->counter_valid = true;
     }
 
     measurement->value = value;
@@ -232,7 +341,7 @@ static float calculate_error_percentage_recent_window(const float error_arr[],
         }
     }
 
-    return clamp_error_percentage(calculate_error_percentage(base_sum, error_sum));
+    return clamp_error_percentage(hashrate_monitor_error_percentage(base_sum, error_sum));
 }
 
 static void update_error_percentage_windows(SystemModule *SYSTEM_MODULE,
@@ -287,6 +396,26 @@ static bool is_hashrate_reasonable(const GlobalState *GLOBAL_STATE, float hashra
     return limit <= 0.0f || hashrate <= limit;
 }
 
+static void update_diagnostic_counter(const GlobalState *state, measurement_t *measurement,
+                                      uint32_t value, uint32_t time_ms, register_type_t reg)
+{
+    update_hash_counter(measurement, value, time_ms);
+    if (!measurement->counter_valid) {
+        measurement->hashrate = 0.0f;
+        return;
+    }
+
+    float limit = expected_hashrate_limit(state) / state->DEVICE_CONFIG.family.asic_count;
+    if (!isfinite(measurement->hashrate) || measurement->hashrate < 0.0f ||
+        (limit > 0.0f && measurement->hashrate > limit)) {
+        ESP_LOGD(TAG, "Discard diagnostic counter rate: type=%d value=%" PRIu32
+                 " delta=%" PRIu32 " rate=%.3fGh/s", reg, measurement->value,
+                 measurement->delta, measurement->hashrate);
+        measurement->hashrate = 0.0f;
+        measurement->counter_valid = false;
+    }
+}
+
 static void update_hashrate_averages(SystemModule * SYSTEM_MODULE)
 {
     hashrate_average_sum += SYSTEM_MODULE->current_hashrate;
@@ -327,9 +456,7 @@ static void update_hashrate_averages(SystemModule * SYSTEM_MODULE)
 
 static void update_error_percentage(SystemModule *SYSTEM_MODULE, float current_hashrate, float error_hashrate)
 {
-    if (!isfinite(current_hashrate) || current_hashrate < 0.0f ||
-        !isfinite(error_hashrate) ||
-        (current_hashrate <= 0.0f && error_hashrate > 0.0f)) {
+    if (!isfinite(current_hashrate) || current_hashrate < 0.0f || !isfinite(error_hashrate)) {
         ESP_LOGW(TAG,
                  "Skip invalid error percentage sample: current=%.3fGh/s error=%.3fGh/s, keep last valid report",
                  current_hashrate,
@@ -338,7 +465,7 @@ static void update_error_percentage(SystemModule *SYSTEM_MODULE, float current_h
         return;
     }
 
-    float error_percentage = clamp_error_percentage(calculate_error_percentage(current_hashrate, error_hashrate));
+    float error_percentage = clamp_error_percentage(hashrate_monitor_error_percentage(current_hashrate, error_hashrate));
     SYSTEM_MODULE->error_percentage = error_percentage;
     if (current_hashrate <= 0.0f) {
         update_error_percentage_windows(SYSTEM_MODULE, current_hashrate, -1.0f);
@@ -348,21 +475,30 @@ static void update_error_percentage(SystemModule *SYSTEM_MODULE, float current_h
     float clamped_error_hashrate = current_hashrate * error_percentage / 100.0f;
     error_hashrate_sum += clamped_error_hashrate;
     error_base_hashrate_sum += current_hashrate;
-    SYSTEM_MODULE->error_percentage_average = calculate_error_percentage((float)error_base_hashrate_sum,
-                                                                         (float)error_hashrate_sum);
+    SYSTEM_MODULE->error_percentage_average = hashrate_monitor_error_percentage((float)error_base_hashrate_sum,
+                                                                                (float)error_hashrate_sum);
 
     update_error_percentage_windows(SYSTEM_MODULE, current_hashrate, clamped_error_hashrate);
 }
 
-static void update_hashrate_8c_average(SystemModule *SYSTEM_MODULE)
+static void update_hashrate_8c(GlobalState *state, int asic_count, bool fast, uint32_t poll_started_ms)
 {
-    if (!isfinite(SYSTEM_MODULE->hashrate_8c) || SYSTEM_MODULE->hashrate_8c < 0.0f) {
-        return;
+    HashrateMonitorModule *monitor = &state->HASHRATE_MONITOR_MODULE;
+    SystemModule *system = &state->SYSTEM_MODULE;
+    float total = 0.0f;
+    bool complete = true;
+    for (int i = 0; i < asic_count; i++) {
+        const measurement_t *sample = &monitor->total_measurement[i];
+        total += sample->hashrate;
+        complete = complete && sample->counter_valid && sample->fast_poll == fast &&
+            (int32_t)(sample->time_ms - poll_started_ms) >= 0;
     }
+    system->hashrate_8c = complete ? total : 0.0f;
+    if (fast || !complete) return;
 
-    hashrate_8c_average_sum += SYSTEM_MODULE->hashrate_8c;
+    hashrate_8c_average_sum += total;
     hashrate_8c_average_count++;
-    SYSTEM_MODULE->hashrate_8c_average = (float)(hashrate_8c_average_sum / hashrate_8c_average_count);
+    system->hashrate_8c_average = (float)(hashrate_8c_average_sum / hashrate_8c_average_count);
 }
 
 void hashrate_monitor_task(void *pvParameters)
@@ -370,6 +506,9 @@ void hashrate_monitor_task(void *pvParameters)
     GlobalState * GLOBAL_STATE = (GlobalState *)pvParameters;
     HashrateMonitorModule * HASHRATE_MONITOR_MODULE = &GLOBAL_STATE->HASHRATE_MONITOR_MODULE;
     SystemModule * SYSTEM_MODULE = &GLOBAL_STATE->SYSTEM_MODULE;
+
+    HASHRATE_MONITOR_MODULE->is_initialized = false;
+    HASHRATE_MONITOR_MODULE->task_running = true;
 
     int asic_count = GLOBAL_STATE->DEVICE_CONFIG.family.asic_count;
     int hash_domains = GLOBAL_STATE->DEVICE_CONFIG.family.asic.hash_domains;
@@ -402,6 +541,7 @@ void hashrate_monitor_task(void *pvParameters)
             HASHRATE_MONITOR_MODULE->nonce_total_90_measurement = NULL;
         }
         heap_caps_free(data);
+        HASHRATE_MONITOR_MODULE->task_running = false;
         vTaskDelete(NULL);
         return;
     }
@@ -416,6 +556,11 @@ void hashrate_monitor_task(void *pvParameters)
         HASHRATE_MONITOR_MODULE->has_8c_diagnostics = false;
     }
 
+    s_primary_time = s_error_time = 0;
+    portENTER_CRITICAL(&s_tuning_mux);
+    uint32_t epoch = s_tuning_sample.epoch + 1;
+    s_tuning_sample = (HashrateTuningSample){.epoch = epoch};
+    portEXIT_CRITICAL(&s_tuning_mux);
     clear_measurements(GLOBAL_STATE);
 
     init_averages();
@@ -423,11 +568,17 @@ void hashrate_monitor_task(void *pvParameters)
     HASHRATE_MONITOR_MODULE->is_initialized = true;
 
     TickType_t taskWakeTime = xTaskGetTickCount();
+    uint32_t previous_poll_ms = 0;
     while (1) {
+        if (!ASIC_io_enter()) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            taskWakeTime = xTaskGetTickCount();
+            continue;
+        }
         if (SYSTEM_MODULE->sleep_mode_active) {
             ESP_LOGI(TAG, "Sleep mode active, hashrate monitor task exit");
-            free_monitor_measurements(HASHRATE_MONITOR_MODULE);
             HASHRATE_MONITOR_MODULE->is_initialized = false;
+            free_monitor_measurements(HASHRATE_MONITOR_MODULE);
             SYSTEM_MODULE->current_hashrate = 0.0f;
             SYSTEM_MODULE->hashrate_average = 0.0f;
             SYSTEM_MODULE->hashrate_1m = 0.0f;
@@ -439,10 +590,21 @@ void hashrate_monitor_task(void *pvParameters)
             SYSTEM_MODULE->error_percentage_average = 0.0f;
             SYSTEM_MODULE->error_percentage_1m = 0.0f;
             SYSTEM_MODULE->error_percentage_10m = 0.0f;
+            HASHRATE_MONITOR_MODULE->task_running = false;
+            ASIC_io_exit();
             vTaskDelete(NULL);
             return;
         }
 
+        bool fast = voltage_tuning_quick_sampling(GLOBAL_STATE);
+        uint32_t poll_ms = fast ? HASHRATE_MONITOR_QUICK_POLL_MS : HASHRATE_MONITOR_POLL_RATE_MS;
+        if (poll_ms != previous_poll_ms) {
+            taskWakeTime = xTaskGetTickCount();
+            previous_poll_ms = poll_ms;
+            ESP_LOGI(TAG, "Hardware counter polling interval=%lu ms", (unsigned long)poll_ms);
+        }
+        __atomic_store_n(&s_fast_poll, fast, __ATOMIC_RELEASE);
+        uint32_t poll_started_ms = esp_timer_get_time() / 1000;
         ASIC_read_registers(GLOBAL_STATE);
 
         vTaskDelay(100 / portTICK_PERIOD_MS);
@@ -451,8 +613,7 @@ void hashrate_monitor_task(void *pvParameters)
         float current_hashrate = get_primary_hashrate(GLOBAL_STATE, HASHRATE_MONITOR_MODULE, asic_count);
 
         if (HASHRATE_MONITOR_MODULE->has_8c_diagnostics) {
-            SYSTEM_MODULE->hashrate_8c = sum_hashrates(HASHRATE_MONITOR_MODULE->total_measurement, asic_count);
-            update_hashrate_8c_average(SYSTEM_MODULE);
+            update_hashrate_8c(GLOBAL_STATE, asic_count, fast, poll_started_ms);
         } else {
             SYSTEM_MODULE->hashrate_8c = 0.0f;
             SYSTEM_MODULE->hashrate_8c_average = 0.0f;
@@ -462,16 +623,46 @@ void hashrate_monitor_task(void *pvParameters)
             ESP_LOGW(TAG, "Skip unreasonable hashrate sample: current=%.3fGh/s limit=%.3fGh/s, keep last valid report",
                      current_hashrate,
                      expected_hashrate_limit(GLOBAL_STATE));
-            vTaskDelayUntil(&taskWakeTime, POLL_RATE / portTICK_PERIOD_MS);
+            ASIC_io_exit();
+            vTaskDelayUntil(&taskWakeTime, pdMS_TO_TICKS(poll_ms));
             continue;
         }
 
         SYSTEM_MODULE->current_hashrate = current_hashrate;
+        if (fast || !HASHRATE_MONITOR_MODULE->primary_measurement->counter_valid ||
+            HASHRATE_MONITOR_MODULE->primary_measurement->fast_poll) {
+            // Fast screening samples must not advance the fixed 5-second average windows.
+            ASIC_io_exit();
+            vTaskDelayUntil(&taskWakeTime, pdMS_TO_TICKS(poll_ms));
+            continue;
+        }
+        if (current_hashrate == 0.0f && error_hashrate > 0.0f) {
+            // A cached error rate cannot establish 100% errors during zero work.
+            for (int i = 0; i < asic_count; i++) {
+                const measurement_t *primary = &HASHRATE_MONITOR_MODULE->primary_measurement[i];
+                const measurement_t *error = &HASHRATE_MONITOR_MODULE->error_measurement[i];
+                if (!HASHRATE_MONITOR_MODULE->has_8c_diagnostics ||
+                    (int32_t)(primary->time_ms - poll_started_ms) < 0 ||
+                    (int32_t)(error->time_ms - poll_started_ms) < 0 ||
+                    !hashrate_monitor_counter_pair_valid(primary, error)) {
+                    error_hashrate = NAN;
+                    break;
+                }
+            }
+        }
         update_error_percentage(SYSTEM_MODULE, current_hashrate, error_hashrate);
 
+        if (hashrate_monitor_averages_reset_pending()) {
+            init_averages();
+            SYSTEM_MODULE->hashrate_average = 0;
+            SYSTEM_MODULE->hashrate_8c_average = 0;
+            SYSTEM_MODULE->error_percentage_average = 0;
+            __atomic_store_n(&s_reset_averages, false, __ATOMIC_RELEASE);
+        }
         update_hashrate_averages(SYSTEM_MODULE);
 
-        vTaskDelayUntil(&taskWakeTime, POLL_RATE / portTICK_PERIOD_MS);
+        ASIC_io_exit();
+        vTaskDelayUntil(&taskWakeTime, pdMS_TO_TICKS(poll_ms));
     }
 }
 
@@ -504,20 +695,24 @@ void hashrate_monitor_register_read(void *pvParameters, register_type_t register
             update_hashrate(&HASHRATE_MONITOR_MODULE->domain_measurements[asic_nr][0], value);
             break;
         case REGISTER_TOTAL_COUNT:
-            update_hash_counter(&HASHRATE_MONITOR_MODULE->total_measurement[asic_nr], value, time_ms);
+            if (HASHRATE_MONITOR_MODULE->has_8c_diagnostics) {
+                update_diagnostic_counter(GLOBAL_STATE, &HASHRATE_MONITOR_MODULE->total_measurement[asic_nr],
+                                          value, time_ms, register_type);
+            } else {
+                update_hash_counter(&HASHRATE_MONITOR_MODULE->total_measurement[asic_nr], value, time_ms);
+            }
             break;
         case REGISTER_DOMAIN_0_COUNT:
-            update_hash_counter(&HASHRATE_MONITOR_MODULE->domain_measurements[asic_nr][0], value, time_ms);
-            break;
         case REGISTER_DOMAIN_1_COUNT:
-            update_hash_counter(&HASHRATE_MONITOR_MODULE->domain_measurements[asic_nr][1], value, time_ms);
-            break;
         case REGISTER_DOMAIN_2_COUNT:
-            update_hash_counter(&HASHRATE_MONITOR_MODULE->domain_measurements[asic_nr][2], value, time_ms);
+        case REGISTER_DOMAIN_3_COUNT: {
+            unsigned domain = register_type - REGISTER_DOMAIN_0_COUNT;
+            if (domain < GLOBAL_STATE->DEVICE_CONFIG.family.asic.hash_domains) {
+                update_diagnostic_counter(GLOBAL_STATE, &HASHRATE_MONITOR_MODULE->domain_measurements[asic_nr][domain],
+                                          value, time_ms, register_type);
+            }
             break;
-        case REGISTER_DOMAIN_3_COUNT:
-            update_hash_counter(&HASHRATE_MONITOR_MODULE->domain_measurements[asic_nr][3], value, time_ms);
-            break;
+        }
         case REGISTER_ERROR_COUNT:
             update_hash_counter(&HASHRATE_MONITOR_MODULE->error_measurement[asic_nr], value, time_ms);
             break;
@@ -528,6 +723,7 @@ void hashrate_monitor_register_read(void *pvParameters, register_type_t register
             ESP_LOGE(TAG, "Invalid register type");
             break;
     }
+    publish_tuning_sample(GLOBAL_STATE);
 }
 
 /*

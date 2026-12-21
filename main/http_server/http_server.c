@@ -1,9 +1,11 @@
+#include "startup_cooling.h"
 #include <pthread.h>
 #include <fcntl.h>
 #include <ctype.h>
 #include <string.h>
 #include <limits.h>
 #include <math.h>
+#include <stddef.h>
 #include <sys/param.h>
 #include <sys/stat.h>
 #include <esp_heap_caps.h>
@@ -39,7 +41,10 @@
 #include "http_client/http_client.h"
 #include "mqtt/mqtt_client.h"
 #include "nvs_config.h"
+#include "nvs.h"
 #include "vcore.h"
+#include "voltage_tuning.h"
+#include "voltage_tuning_config.h"
 #include "power.h"
 #include "connect.h"
 #include "asic.h"
@@ -52,10 +57,15 @@
 #include "screen.h"
 #include "system.h"
 #include "runtime_error.h"
+#include "usb_serial_jtag/usb_serial_jtag.h"
+#include "self_test/factory_protocol.h"
 #include "websocket.h"
 #include "self_test/errcode.h"
+#include "factory/factory_config_update.h"
+#include "factory/factory_command_query.h"
 #include "factory/factory_settings.h"
 #include "factory/final_test_service.h"
+#include "factory/aging_temperature_history.h"
 #include "sn_efuse.h"
 #include "upgrade/upgrade_config.h"
 #include "upgrade/upgrade_manager.h"
@@ -63,7 +73,8 @@
 static const char * TAG = "http_server";
 static const char * CORS_TAG = "CORS";
 
-static char axeOSVersion[64];
+// Loaded before cloud tasks start; immutable until reboot, including WWW upgrades.
+static char webVersion[64] = "unknown";
 
 static const char * STATS_LABEL_HASHRATE = "hashrate";
 static const char * STATS_LABEL_HASHRATE_1m = "hashrate_1m";
@@ -405,27 +416,41 @@ esp_err_t is_network_allowed(httpd_req_t * req)
     return ESP_FAIL;
 }
 
-static void readAxeOSVersion(void) {
+void http_server_get_web_version(char *version, size_t size)
+{
+    if (version == NULL || size == 0) return;
+    // Cloud callers may run on PSRAM stacks, which cannot perform SPIFFS/Flash I/O.
+    snprintf(version, size, "%s", webVersion);
+}
+
+// Only called while mounting WWW on the internal-stack startup path.
+static void read_web_version_file(char *version, size_t size)
+{
+    if (version == NULL || size == 0) {
+        return;
+    }
+    snprintf(version, size, "unknown");
     FILE* f = fopen("/version.txt", "r");
-    if (f != NULL) {
-        size_t n = fread(axeOSVersion, 1, sizeof(axeOSVersion) - 1, f);
-        axeOSVersion[n] = '\0';
-        while (n > 0 && isspace((unsigned char)axeOSVersion[n - 1])) {
-            axeOSVersion[--n] = '\0';
-        }
-        if (n == sizeof(axeOSVersion) - 1) {
-            ESP_LOGW(TAG, "AxeOS version may be truncated (buffer=%d)", sizeof(axeOSVersion));
-        }
-        fclose(f);
+    if (f == NULL) {
+        return;
+    }
+    size_t n = fread(version, 1, size - 1, f);
+    bool invalid = ferror(f) || (n == size - 1 && fgetc(f) != EOF);
+    fclose(f);
+    version[n] = '\0';
+    while (n > 0 && isspace((unsigned char)version[n - 1])) {
+        version[--n] = '\0';
+    }
+    if (invalid || n == 0) {
+        snprintf(version, size, "unknown");
+    }
+}
 
-        ESP_LOGI(TAG, "AxeOS version: %s", axeOSVersion);
-
-        if (strcmp(axeOSVersion, esp_app_get_description()->version) != 0) {
-            ESP_LOGE(TAG, "Firmware (%s) and AxeOS (%s) versions do not match. Please make sure to update both www.bin and esp-miner.bin.", esp_app_get_description()->version, axeOSVersion);
-        }
-    } else {
-        strcpy(axeOSVersion, "unknown");
-        ESP_LOGE(TAG, "Failed to open AxeOS version.txt");
+static void readAxeOSVersion(void) {
+    read_web_version_file(webVersion, sizeof(webVersion));
+    ESP_LOGI(TAG, "AxeOS version: %s", webVersion);
+    if (strcmp(webVersion, esp_app_get_description()->version) != 0) {
+        ESP_LOGE(TAG, "Firmware (%s) and AxeOS (%s) versions do not match. Please make sure to update both www.bin and esp-miner.bin.", esp_app_get_description()->version, webVersion);
     }
 }
 
@@ -662,6 +687,7 @@ static esp_err_t handle_options_request(httpd_req_t * req)
 
 bool check_settings_and_update(const cJSON * const root)
 {
+    VoltageTuningConfig tuning;
     bool result = true;
 
     for (NvsConfigKey key = 0; key < NVS_CONFIG_COUNT; key++) {
@@ -670,6 +696,12 @@ bool check_settings_and_update(const cJSON * const root)
 
         cJSON * item = cJSON_GetObjectItem(root, setting->rest_name);
         if (!item) continue;
+
+        if (key == NVS_CONFIG_FACTORY_SERIAL_ENABLED &&
+            (!cJSON_IsBool(item) || (cJSON_IsTrue(item) && factory_protocol_tests_passed()))) {
+            ESP_LOGW(TAG, "factorySerialEnabled requires a boolean; enabling is forbidden after all factory tests pass");
+            result = false;
+        }
 
         switch (setting->type) {
             case TYPE_STR: {
@@ -689,6 +721,9 @@ bool check_settings_and_update(const cJSON * const root)
             case TYPE_I32: {
                 if (!cJSON_IsNumber(item)) {
                     ESP_LOGW(TAG, "Invalid type for '%s', expected number", setting->rest_name);                            
+                    result = false;
+                } else if (key == NVS_CONFIG_MIN_FAN_SPEED && item->valuedouble != item->valueint) {
+                    ESP_LOGW(TAG, "Value for '%s' must be an integer", setting->rest_name);
                     result = false;
                 } else if ((item->valueint < setting->min) || (item->valueint > setting->max)) {
                     ESP_LOGW(TAG, "Value '%d' for '%s' is out of range", item->valueint, setting->rest_name);
@@ -710,7 +745,8 @@ bool check_settings_and_update(const cJSON * const root)
                 if (!cJSON_IsNumber(item)) {
                     ESP_LOGW(TAG, "Invalid type for '%s', expected number", setting->rest_name);                            
                     result = false;
-                } else if ((item->valuedouble < setting->min) || (item->valuedouble > setting->max)) {
+                } else if (!isfinite(item->valuedouble) ||
+                           (item->valuedouble < setting->min) || (item->valuedouble > setting->max)) {
                     ESP_LOGW(TAG, "Value '%f' for '%s' is out of range", item->valuedouble, setting->rest_name);
                     result = false;
                 }
@@ -742,11 +778,14 @@ bool check_settings_and_update(const cJSON * const root)
         }
     }
 
+    if (result && voltage_tuning_config_apply(GLOBAL_STATE, VT_CONFIG_NORMAL, root, UINT16_MAX, &tuning)) result = false;
     if (result) {
         // update NVS (if result is okay) and clean up    
         for (NvsConfigKey key = 0; key < NVS_CONFIG_COUNT; key++) {
             Settings *setting = nvs_config_get_settings(key);
-            if (!setting || !setting->rest_name) continue;
+            if (!setting || !setting->rest_name ||
+                key == NVS_CONFIG_ASIC_VOLTAGE || key == NVS_CONFIG_ASIC_FREQUENCY ||
+                key == NVS_CONFIG_VOLTAGE_TUNING_ENABLED) continue;
 
             cJSON * item = cJSON_GetObjectItem(root, setting->rest_name);
             if (!item) continue;
@@ -774,7 +813,17 @@ bool check_settings_and_update(const cJSON * const root)
         }
     }
 
+    if (result && cJSON_HasObjectItem(root, "factorySerialEnabled")) {
+        usb_serial_jtag_poll();
+    }
     return result;
+}
+
+static bool valid_eval_window(const cJSON *item, uint16_t minimum)
+{
+    return cJSON_IsNumber(item) && item->valuedouble >= minimum &&
+           item->valuedouble <= VOLTAGE_TUNING_EVAL_MAX_S &&
+           trunc(item->valuedouble) == item->valuedouble;
 }
 
 static esp_err_t PATCH_update_settings(httpd_req_t * req)
@@ -822,10 +871,15 @@ static esp_err_t PATCH_update_settings(httpd_req_t * req)
         return ESP_OK;
     }
 
-    if (!check_settings_and_update(root)) {
+    const cJSON *eval_window = cJSON_GetObjectItemCaseSensitive(root, "vtEvalSec");
+    if ((eval_window && !valid_eval_window(eval_window, VOLTAGE_TUNING_EVAL_NORMAL_MIN_S)) ||
+        !check_settings_and_update(root)) {
         cJSON_Delete(root);
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Wrong API input");
         return ESP_OK;
+    }
+    if (eval_window) {
+        nvs_config_set_u16(NVS_CONFIG_VOLTAGE_TUNING_EVAL_S, (uint16_t)eval_window->valuedouble);
     }
 
     cJSON_Delete(root);
@@ -905,6 +959,533 @@ static char *read_req_body(httpd_req_t *req)
     return buf;
 }
 
+typedef enum {
+    FT_CONFIG_U16,
+    FT_CONFIG_FLOAT,
+} ft_config_value_type_t;
+
+typedef enum {
+    FT_CONFIG_NO_PAIR = -1,
+    FT_CONFIG_POWER_PAIR,
+    FT_CONFIG_FAN_PAIR,
+    FT_CONFIG_GHS_PAIR,
+    FT_CONFIG_ERROR_PAIR,
+} ft_config_pair_t;
+
+typedef struct {
+    const char *name;
+    NvsConfigKey key;
+    ft_config_value_type_t type;
+    double min;
+    double max;
+    size_t config_offset;
+    size_t runtime_offset;
+    ft_config_pair_t pair;
+    bool pair_max;
+} ft_config_field_t;
+
+#define FT_U16(name, key, config, runtime, min, max, pair, pair_max) \
+    {name, key, FT_CONFIG_U16, min, max, offsetof(FinalTestConfig, config), \
+     offsetof(SelfTestModule, runtime), pair, pair_max}
+#define FT_FLOAT(name, key, config, runtime, min, max, pair, pair_max) \
+    {name, key, FT_CONFIG_FLOAT, min, max, offsetof(FinalTestConfig, config), \
+     offsetof(SelfTestModule, runtime), pair, pair_max}
+
+static const ft_config_field_t s_ft_config_fields[] = {
+    FT_U16("time", NVS_CONFIG_FACTORY_FINAL_TEST_TIME_MIN, duration_min, time_min, 1, UINT16_MAX, FT_CONFIG_NO_PAIR, false),
+    FT_FLOAT("power_min", NVS_CONFIG_FACTORY_FINAL_TEST_POWER_MIN, power_min_w, power_min, 5, 1000, FT_CONFIG_POWER_PAIR, false),
+    FT_FLOAT("power_max", NVS_CONFIG_FACTORY_FINAL_TEST_POWER_MAX, power_max_w, power_max, 0, 1000, FT_CONFIG_POWER_PAIR, true),
+    FT_U16("power_target_err_count", NVS_CONFIG_FACTORY_FINAL_TEST_POWER_TARGET_ERR_COUNT, power_target_err_count, power_target_err_count, 1, UINT16_MAX, FT_CONFIG_NO_PAIR, false),
+    FT_U16("fan_rpm_min", NVS_CONFIG_FACTORY_FINAL_TEST_FAN_RPM_MIN, fan_rpm_min, fan_rpm_min, 0, UINT16_MAX, FT_CONFIG_FAN_PAIR, false),
+    FT_U16("fan_rpm_max", NVS_CONFIG_FACTORY_FINAL_TEST_FAN_RPM_MAX, fan_rpm_max, fan_rpm_max, 0, UINT16_MAX, FT_CONFIG_FAN_PAIR, true),
+    FT_U16("fan_target_err_count", NVS_CONFIG_FACTORY_FINAL_TEST_FAN_TARGET_ERR_COUNT, fan_target_err_count, fan_target_err_count, 1, UINT16_MAX, FT_CONFIG_NO_PAIR, false),
+    FT_FLOAT("ghs_min", NVS_CONFIG_FACTORY_FINAL_TEST_GHS_MIN, ghs_min, ghs_min, 1, 100000, FT_CONFIG_GHS_PAIR, false),
+    FT_FLOAT("ghs_max", NVS_CONFIG_FACTORY_FINAL_TEST_GHS_MAX, ghs_max, ghs_max, 0, 100000, FT_CONFIG_GHS_PAIR, true),
+    FT_FLOAT("errorPercentage_min", NVS_CONFIG_FACTORY_FINAL_TEST_ERROR_PERCENTAGE_MIN, error_percentage_min, error_percentage_min, 0, 1000, FT_CONFIG_ERROR_PAIR, false),
+    FT_FLOAT("errorPercentage_max", NVS_CONFIG_FACTORY_FINAL_TEST_ERROR_PERCENTAGE_MAX, error_percentage_max, error_percentage_max, 0, 1000, FT_CONFIG_ERROR_PAIR, true),
+    FT_U16("errorPercentage_delay", NVS_CONFIG_FACTORY_FINAL_TEST_ERROR_PERCENTAGE_DELAY, error_percentage_delay_s, error_percentage_delay_s, FACTORY_FINAL_TEST_ERROR_PERCENTAGE_DELAY_MIN_S, UINT16_MAX, FT_CONFIG_NO_PAIR, false),
+    FT_U16("error_percentage_target_err_count", NVS_CONFIG_FACTORY_FINAL_TEST_ERROR_PERCENTAGE_TARGET_ERR_COUNT, error_percentage_target_err_count, error_percentage_target_err_count, 1, UINT16_MAX, FT_CONFIG_NO_PAIR, false),
+    FT_FLOAT("error_percentage_hashrate_min", NVS_CONFIG_FACTORY_FINAL_TEST_ERROR_PERCENTAGE_HASHRATE_MIN, error_percentage_hashrate_min, error_percentage_hashrate_min, 0, 100000, FT_CONFIG_NO_PAIR, false),
+    FT_U16("pool_detect_timeout", NVS_CONFIG_FACTORY_FINAL_TEST_POOL_DETECT_TIMEOUT, pool_detect_timeout_s, pool_detect_timeout_s, 1, UINT16_MAX, FT_CONFIG_NO_PAIR, false),
+    FT_U16("target_temp", NVS_CONFIG_FACTORY_FINAL_TEST_TARGET_TEMP, target_temp_c, target_temp_c, 0, 80, FT_CONFIG_NO_PAIR, false),
+    FT_U16("temp_target_err_count", NVS_CONFIG_FACTORY_FINAL_TEST_TEMP_TARGET_ERR_COUNT, temp_target_err_count, temp_target_err_count, 5, UINT16_MAX, FT_CONFIG_NO_PAIR, false),
+    FT_U16("wifi_disconnect_timeout", NVS_CONFIG_FACTORY_FINAL_TEST_WIFI_DISCONNECT_TIMEOUT, wifi_disconnect_timeout_s, wifi_disconnect_timeout_s, 1, UINT16_MAX, FT_CONFIG_NO_PAIR, false),
+};
+
+#undef FT_U16
+#undef FT_FLOAT
+
+static bool ft_config_parse_value(const cJSON *item, const ft_config_field_t *field, double *value)
+{
+    if (!cJSON_IsNumber(item) || !isfinite(item->valuedouble) ||
+        item->valuedouble < field->min || item->valuedouble > field->max ||
+        (field->type == FT_CONFIG_U16 && trunc(item->valuedouble) != item->valuedouble)) {
+        return false;
+    }
+    // Compare and persist the same float32 value that the NVS configuration uses.
+    *value = field->type == FT_CONFIG_FLOAT
+                 ? (double)(float)item->valuedouble : item->valuedouble;
+    return true;
+}
+
+static double ft_config_get_value(const FinalTestConfig *config, const ft_config_field_t *field)
+{
+    const char *ptr = (const char *)config + field->config_offset;
+    return field->type == FT_CONFIG_U16 ? *(const uint16_t *)ptr : *(const float *)ptr;
+}
+
+static void ft_config_save_value_async(const ft_config_field_t *field, double value)
+{
+    if (field->type == FT_CONFIG_U16) {
+        nvs_config_set_u16(field->key, (uint16_t)value);
+    } else {
+        nvs_config_set_float(field->key, (float)value);
+    }
+}
+
+static void ft_config_apply_value(FinalTestConfig *config, SelfTestModule *runtime,
+                                  const ft_config_field_t *field, double value)
+{
+    char *config_ptr = (char *)config + field->config_offset;
+    if (field->type == FT_CONFIG_U16) {
+        *(uint16_t *)config_ptr = (uint16_t)value;
+    } else {
+        *(float *)config_ptr = (float)value;
+    }
+
+    if (runtime == NULL || !runtime->is_active || runtime->is_pt || runtime->is_finished) {
+        return;
+    }
+    char *runtime_ptr = (char *)runtime + field->runtime_offset;
+    if (field->type == FT_CONFIG_U16) {
+        *(uint16_t *)runtime_ptr = (uint16_t)value;
+    } else {
+        *(float *)runtime_ptr = (float)value;
+    }
+}
+
+static bool only_unknown_config_fields(const cJSON *skipped)
+{
+    if (!skipped->child) return false;
+    for (const cJSON *item = skipped->child; item; item = item->next) {
+        if (!cJSON_IsString(item) || strcmp(item->valuestring, "unknown_field") != 0) return false;
+    }
+    return true;
+}
+
+static esp_err_t POST_factory_config_final_test(httpd_req_t *req)
+{
+    if (is_network_allowed(req) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
+    }
+    if (set_cors_headers(req) != ESP_OK) {
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
+    httpd_resp_set_type(req, "application/json");
+
+    char *body = read_req_body(req);
+    cJSON *input = body != NULL ? cJSON_Parse(body) : NULL;
+    free(body);
+    if (!cJSON_IsObject(input)) {
+        cJSON_Delete(input);
+        factory_send_cmd_response(req, m_request_tick++, req->uri, false, ERR_INVALID_PARAM, NULL);
+        return ESP_OK;
+    }
+
+    FinalTestConfig config = {0};
+    if (factory_settings_load_final(&config) != ESP_OK) {
+        cJSON_Delete(input);
+        factory_send_cmd_response(req, m_request_tick++, req->uri, false, ERR_INVALID_STATE, NULL);
+        return ESP_OK;
+    }
+
+    cJSON *param = cJSON_CreateObject();
+    cJSON *applied = cJSON_CreateArray();
+    cJSON *skipped = cJSON_CreateObject();
+    if (param == NULL || applied == NULL || skipped == NULL) {
+        cJSON_Delete(param);
+        cJSON_Delete(applied);
+        cJSON_Delete(skipped);
+        cJSON_Delete(input);
+        factory_send_cmd_response(req, m_request_tick++, req->uri, false, ERR_NO_MEMORY, NULL);
+        return ESP_OK;
+    }
+    cJSON_AddItemToObject(param, "applied", applied);
+    cJSON_AddItemToObject(param, "skipped", skipped);
+
+    // Unknown keys are reported, while each recognized key is handled independently.
+    for (cJSON *item = input->child; item != NULL; item = item->next) {
+        bool known = item->string != NULL &&
+                     (strcasecmp(item->string, "vol") == 0 || strcasecmp(item->string, "freq") == 0 ||
+                      strcasecmp(item->string, VT_MAX_VOLTAGE_FIELD) == 0 ||
+                      strcasecmp(item->string, VT_ENABLED_FIELD) == 0 ||
+                      strcasecmp(item->string, VT_DIRECTION_FIELD) == 0 ||
+                      strcasecmp(item->string, VT_MIN_VOLTAGE_FIELD) == 0 ||
+                      strcasecmp(item->string, VT_WARMUP_SECONDS_FIELD) == 0 ||
+                      strcasecmp(item->string, VT_TARGET_TEMP_FIELD) == 0 ||
+                      strcasecmp(item->string, VT_DEFAULT_FAN_FIELD) == 0 ||
+                      strcasecmp(item->string, VT_FORCE_SCREENING_FIELD) == 0 ||
+                      strcmp(item->string, "vtEvalSec") == 0 ||
+                      strcmp(item->string, "startup_cooling_s") == 0 ||
+                      strcmp(item->string, "startup_cooling_mode") == 0 ||
+                      strcmp(item->string, "startup_cooling_temp_c") == 0 ||
+                      strcmp(item->string, "pid_autofanspeed") == 0 ||
+                      strcmp(item->string, "pid_temptarget") == 0 ||
+                      strcmp(item->string, "pid_manualFanSpeed") == 0 ||
+                      strcmp(item->string, "temp_history_enabled") == 0 ||
+                      strcmp(item->string, "clear") == 0 ||
+                      strcmp(item->string, "temp_history_interval_s") == 0);
+        for (size_t i = 0; i < sizeof(s_ft_config_fields) / sizeof(s_ft_config_fields[0]); i++) {
+            if (item->string != NULL && strcmp(item->string, s_ft_config_fields[i].name) == 0) {
+                known = true;
+                break;
+            }
+        }
+        if (!known && item->string != NULL) {
+            cJSON_AddStringToObject(skipped, item->string, "unknown_field");
+        }
+    }
+
+    size_t applied_count = 0;
+    SelfTestModule *runtime = &GLOBAL_STATE->SELF_TEST_MODULE;
+
+    const cJSON *clear = cJSON_GetObjectItemCaseSensitive(input, "clear");
+    if (clear != NULL) {
+        if (!cJSON_IsBool(clear)) {
+            cJSON_AddStringToObject(skipped, "clear", "invalid_value");
+        } else if (!cJSON_IsTrue(clear)) {
+            cJSON_AddStringToObject(skipped, "clear", "no_effect");
+        } else if (factory_settings_clear_aging_result(false) != ESP_OK) {
+            cJSON_AddStringToObject(skipped, "clear", "storage_error");
+        } else {
+            cJSON_AddItemToArray(applied, cJSON_CreateString("clear"));
+            applied_count++;
+        }
+    }
+
+    const cJSON *temp_history_enabled =
+        cJSON_GetObjectItemCaseSensitive(input, "temp_history_enabled");
+    if (temp_history_enabled != NULL) {
+        if (runtime->is_active && !runtime->is_finished && !runtime->is_offline) {
+            cJSON_AddStringToObject(skipped, "temp_history_enabled", "active_session");
+        } else if (!cJSON_IsBool(temp_history_enabled)) {
+            cJSON_AddStringToObject(skipped, "temp_history_enabled", "invalid_value");
+        } else {
+            nvs_config_set_bool(NVS_CONFIG_FACTORY_FINAL_TEST_TEMP_HISTORY_ENABLED,
+                                cJSON_IsTrue(temp_history_enabled));
+            cJSON_AddItemToArray(applied, cJSON_CreateString("temp_history_enabled"));
+            applied_count++;
+        }
+    }
+
+    const cJSON *temp_history_interval =
+        cJSON_GetObjectItemCaseSensitive(input, "temp_history_interval_s");
+    if (temp_history_interval != NULL) {
+        if (runtime->is_active && !runtime->is_finished && !runtime->is_offline) {
+            cJSON_AddStringToObject(skipped, "temp_history_interval_s", "active_session");
+        } else if (!cJSON_IsNumber(temp_history_interval) ||
+                   !isfinite(temp_history_interval->valuedouble) ||
+                   trunc(temp_history_interval->valuedouble) != temp_history_interval->valuedouble ||
+                   temp_history_interval->valuedouble < AGING_TEMP_HISTORY_INTERVAL_MIN_S ||
+                   temp_history_interval->valuedouble > AGING_TEMP_HISTORY_INTERVAL_MAX_S) {
+            cJSON_AddStringToObject(skipped, "temp_history_interval_s", "invalid_value");
+        } else {
+            nvs_config_set_u16(NVS_CONFIG_FACTORY_FINAL_TEST_TEMP_HISTORY_INTERVAL,
+                               (uint16_t)temp_history_interval->valuedouble);
+            cJSON_AddItemToArray(applied, cJSON_CreateString("temp_history_interval_s"));
+            applied_count++;
+        }
+    }
+
+    const cJSON *eval_window = cJSON_GetObjectItemCaseSensitive(input, "vtEvalSec");
+    if (eval_window) {
+        if (!valid_eval_window(eval_window, VOLTAGE_TUNING_EVAL_AGING_MIN_S)) {
+            cJSON_AddStringToObject(skipped, "vtEvalSec", "invalid_value");
+        } else {
+            nvs_config_set_u16(NVS_CONFIG_FACTORY_FINAL_TEST_VOLTAGE_TUNING_EVAL_S,
+                               (uint16_t)eval_window->valuedouble);
+            cJSON_AddItemToArray(applied, cJSON_CreateString("vtEvalSec"));
+            applied_count++;
+        }
+    }
+
+    const cJSON *startup_cooling = cJSON_GetObjectItemCaseSensitive(input, "startup_cooling_s");
+    if (startup_cooling != NULL) {
+        if (!cJSON_IsNumber(startup_cooling) || !isfinite(startup_cooling->valuedouble) ||
+            trunc(startup_cooling->valuedouble) != startup_cooling->valuedouble ||
+            startup_cooling->valuedouble < FACTORY_AGING_STARTUP_COOLING_MIN_S ||
+            startup_cooling->valuedouble > FACTORY_AGING_STARTUP_COOLING_MAX_S) {
+            cJSON_AddStringToObject(skipped, "startup_cooling_s", "invalid_value");
+        } else {
+            nvs_config_set_u16(NVS_CONFIG_FACTORY_FINAL_TEST_STARTUP_COOLING_S,
+                               (uint16_t)startup_cooling->valuedouble);
+            cJSON_AddItemToArray(applied, cJSON_CreateString("startup_cooling_s"));
+            applied_count++;
+        }
+    }
+
+    const cJSON *cooling_mode = cJSON_GetObjectItemCaseSensitive(input, "startup_cooling_mode");
+    if (cooling_mode != NULL) {
+        if (!cJSON_IsNumber(cooling_mode) || !isfinite(cooling_mode->valuedouble) ||
+            trunc(cooling_mode->valuedouble) != cooling_mode->valuedouble ||
+            cooling_mode->valuedouble < FACTORY_AGING_STARTUP_COOLING_TIME_ONLY ||
+            cooling_mode->valuedouble > FACTORY_AGING_STARTUP_COOLING_TIME_TEMP) {
+            cJSON_AddStringToObject(skipped, "startup_cooling_mode", "invalid_value");
+        } else {
+            nvs_config_set_u16(NVS_CONFIG_FACTORY_FINAL_TEST_STARTUP_COOLING_MODE, (uint16_t)cooling_mode->valuedouble);
+            cJSON_AddItemToArray(applied, cJSON_CreateString("startup_cooling_mode"));
+            applied_count++;
+        }
+    }
+    const cJSON *cooling_temp = cJSON_GetObjectItemCaseSensitive(input, "startup_cooling_temp_c");
+    if (cooling_temp != NULL) {
+        if (!cJSON_IsNumber(cooling_temp) || !isfinite(cooling_temp->valuedouble) ||
+            cooling_temp->valuedouble < FACTORY_AGING_STARTUP_COOLING_TEMP_MIN_C ||
+            cooling_temp->valuedouble > FACTORY_AGING_STARTUP_COOLING_TEMP_MAX_C) {
+            cJSON_AddStringToObject(skipped, "startup_cooling_temp_c", "invalid_value");
+        } else {
+            nvs_config_set_float(NVS_CONFIG_FACTORY_FINAL_TEST_STARTUP_COOLING_TEMP, (float)cooling_temp->valuedouble);
+            cJSON_AddItemToArray(applied, cJSON_CreateString("startup_cooling_temp_c"));
+            applied_count++;
+        }
+    }
+
+    VoltageTuningConfig tuning;
+    applied_count += voltage_tuning_config_apply_aging(GLOBAL_STATE, VT_CONFIG_FT, input, &tuning, applied, skipped);
+
+    const cJSON *pid_autofanspeed = cJSON_GetObjectItemCaseSensitive(input, "pid_autofanspeed");
+    if (pid_autofanspeed != NULL) {
+        if (!cJSON_IsBool(pid_autofanspeed)) {
+            cJSON_AddStringToObject(skipped, "pid_autofanspeed", "invalid_value");
+        } else {
+            nvs_config_set_bool(NVS_CONFIG_AUTO_FAN_SPEED, cJSON_IsTrue(pid_autofanspeed));
+            cJSON_AddItemToArray(applied, cJSON_CreateString("pid_autofanspeed"));
+            applied_count++;
+        }
+    }
+
+    const cJSON *pid_temptarget = cJSON_GetObjectItemCaseSensitive(input, "pid_temptarget");
+    if (pid_temptarget != NULL) {
+        if (!cJSON_IsNumber(pid_temptarget) || !isfinite(pid_temptarget->valuedouble) ||
+            trunc(pid_temptarget->valuedouble) != pid_temptarget->valuedouble ||
+            pid_temptarget->valuedouble < 35 || pid_temptarget->valuedouble > 66) {
+            cJSON_AddStringToObject(skipped, "pid_temptarget", "invalid_value");
+        } else {
+            nvs_config_set_u16(NVS_CONFIG_TEMP_TARGET, (uint16_t)pid_temptarget->valuedouble);
+            cJSON_AddItemToArray(applied, cJSON_CreateString("pid_temptarget"));
+            applied_count++;
+        }
+    }
+
+    const cJSON *pid_manual_fan_speed =
+        cJSON_GetObjectItemCaseSensitive(input, "pid_manualFanSpeed");
+    if (pid_manual_fan_speed != NULL) {
+        if (!cJSON_IsNumber(pid_manual_fan_speed) ||
+            !isfinite(pid_manual_fan_speed->valuedouble) ||
+            trunc(pid_manual_fan_speed->valuedouble) != pid_manual_fan_speed->valuedouble ||
+            pid_manual_fan_speed->valuedouble < 0 || pid_manual_fan_speed->valuedouble > 100) {
+            cJSON_AddStringToObject(skipped, "pid_manualFanSpeed", "invalid_value");
+        } else {
+            nvs_config_set_u16(NVS_CONFIG_MANUAL_FAN_SPEED,
+                               (uint16_t)pid_manual_fan_speed->valuedouble);
+            cJSON_AddItemToArray(applied, cJSON_CreateString("pid_manualFanSpeed"));
+            applied_count++;
+        }
+    }
+
+    for (size_t i = 0; i < sizeof(s_ft_config_fields) / sizeof(s_ft_config_fields[0]); i++) {
+        const ft_config_field_t *field = &s_ft_config_fields[i];
+        if (field->pair != FT_CONFIG_NO_PAIR && field->pair_max) {
+            continue; // The minimum field handles both sides of the pair.
+        }
+        const cJSON *item = cJSON_GetObjectItemCaseSensitive(input, field->name);
+        const ft_config_field_t *upper = NULL;
+        const cJSON *upper_item = NULL;
+        if (field->pair != FT_CONFIG_NO_PAIR) {
+            upper = &s_ft_config_fields[i + 1];
+            upper_item = cJSON_GetObjectItemCaseSensitive(input, upper->name);
+        }
+        if (item == NULL && upper_item == NULL) {
+            continue;
+        }
+
+        double value = 0, upper_value = 0;
+        bool valid = item != NULL && ft_config_parse_value(item, field, &value);
+        bool upper_valid = upper_item != NULL && ft_config_parse_value(upper_item, upper, &upper_value);
+        if (item != NULL && !valid) cJSON_AddStringToObject(skipped, field->name, "invalid_value");
+        if (upper_item != NULL && !upper_valid) cJSON_AddStringToObject(skipped, upper->name, "invalid_value");
+        if (!valid && !upper_valid) continue;
+
+        double proposed_min = valid ? value : ft_config_get_value(&config, field);
+        double proposed_max = upper_valid ? upper_value :
+                              (upper != NULL ? ft_config_get_value(&config, upper) : 0);
+        bool range_valid = upper == NULL ||
+                           (field->pair == FT_CONFIG_FAN_PAIR || field->pair == FT_CONFIG_ERROR_PAIR
+                                ? proposed_max >= proposed_min : proposed_max > proposed_min);
+        if (!range_valid) {
+            if (valid) cJSON_AddStringToObject(skipped, field->name, "invalid_range");
+            if (upper_valid) cJSON_AddStringToObject(skipped, upper->name, "invalid_range");
+            continue;
+        }
+
+        // Publish a validated numeric range together; no JSON/NVS calls under this lock.
+        final_test_service_config_lock();
+        if (valid) ft_config_apply_value(&config, runtime, field, value);
+        if (upper_valid) ft_config_apply_value(&config, runtime, upper, upper_value);
+        final_test_service_config_unlock();
+        if (valid) {
+            ft_config_save_value_async(field, value);
+            cJSON_AddItemToArray(applied, cJSON_CreateString(field->name));
+            applied_count++;
+        }
+        if (upper_valid) {
+            ft_config_save_value_async(upper, upper_value);
+            cJSON_AddItemToArray(applied, cJSON_CreateString(upper->name));
+            applied_count++;
+        }
+    }
+
+    cJSON_Delete(input);
+    if (applied_count == 0 && !only_unknown_config_fields(skipped)) {
+        cJSON_Delete(param);
+        factory_send_cmd_response(req, m_request_tick++, req->uri, false, ERR_INVALID_PARAM, NULL);
+        return ESP_OK;
+    }
+    factory_send_cmd_response(req, m_request_tick++, req->uri, true, ERR_OK, param);
+    return ESP_OK;
+}
+
+static esp_err_t POST_factory_config_final_test2(httpd_req_t *req)
+{
+    if (is_network_allowed(req) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
+    }
+    if (set_cors_headers(req) != ESP_OK) {
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
+    httpd_resp_set_type(req, "application/json");
+
+    char *body = read_req_body(req);
+    cJSON *input = body != NULL ? cJSON_Parse(body) : NULL;
+    free(body);
+    if (!cJSON_IsObject(input)) {
+        cJSON_Delete(input);
+        factory_send_cmd_response(req, m_request_tick++, req->uri,
+                                  false, ERR_INVALID_PARAM, NULL);
+        return ESP_OK;
+    }
+
+    cJSON *param = cJSON_CreateObject();
+    cJSON *applied = cJSON_CreateArray();
+    cJSON *skipped = cJSON_CreateObject();
+    if (param == NULL || applied == NULL || skipped == NULL) {
+        cJSON_Delete(param);
+        cJSON_Delete(applied);
+        cJSON_Delete(skipped);
+        cJSON_Delete(input);
+        factory_send_cmd_response(req, m_request_tick++, req->uri,
+                                  false, ERR_NO_MEMORY, NULL);
+        return ESP_OK;
+    }
+    cJSON_AddItemToObject(param, "applied", applied);
+    cJSON_AddItemToObject(param, "skipped", skipped);
+
+    SelfTestModule *runtime = &GLOBAL_STATE->SELF_TEST_MODULE;
+    if (runtime->is_active && !runtime->is_finished && runtime->is_offline) {
+        if (cJSON_GetObjectItemCaseSensitive(input, "temp_history_enabled") != NULL) {
+            cJSON_AddStringToObject(skipped, "temp_history_enabled", "active_session");
+            cJSON_DeleteItemFromObjectCaseSensitive(input, "temp_history_enabled");
+        }
+        if (cJSON_GetObjectItemCaseSensitive(input, "temp_history_interval_s") != NULL) {
+            cJSON_AddStringToObject(skipped, "temp_history_interval_s", "active_session");
+            cJSON_DeleteItemFromObjectCaseSensitive(input, "temp_history_interval_s");
+        }
+    }
+
+    size_t applied_count = factory_apply_ft2_config_json(input, applied, skipped);
+    cJSON_Delete(input);
+    if (applied_count == 0 && !only_unknown_config_fields(skipped)) {
+        cJSON_Delete(param);
+        factory_send_cmd_response(req, m_request_tick++, req->uri,
+                                  false, ERR_INVALID_PARAM, NULL);
+        return ESP_OK;
+    }
+
+    factory_send_cmd_response(req, m_request_tick++, req->uri, true, ERR_OK, param);
+    return ESP_OK;
+}
+
+static bool factory_parse_history_query_u32(const char *query,
+                                            const char *name,
+                                            uint32_t default_value,
+                                            uint32_t max_value,
+                                            uint32_t *out)
+{
+    char value[16];
+    char *end = NULL;
+    unsigned long parsed;
+
+    if (out == NULL) {
+        return false;
+    }
+    *out = default_value;
+    if (query == NULL || httpd_query_key_value(query, name, value, sizeof(value)) != ESP_OK) {
+        return true;
+    }
+    parsed = strtoul(value, &end, 10);
+    if (end == value || *end != '\0' || parsed > max_value) {
+        return false;
+    }
+    *out = (uint32_t)parsed;
+    return true;
+}
+
+static esp_err_t GET_factory_temperature_history(httpd_req_t *req)
+{
+    char query[128] = {0};
+    uint32_t offset = 0;
+    uint32_t limit = 128;
+    cJSON *param = NULL;
+
+    if (is_network_allowed(req) != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
+    }
+    if (set_cors_headers(req) != ESP_OK) {
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
+    httpd_resp_set_type(req, "application/json");
+
+    size_t query_len = httpd_req_get_url_query_len(req);
+    if (query_len >= sizeof(query) ||
+        (query_len > 0 && httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) ||
+        !factory_parse_history_query_u32(query_len > 0 ? query : NULL,
+                                         "offset", 0, UINT32_MAX, &offset) ||
+        !factory_parse_history_query_u32(query_len > 0 ? query : NULL,
+                                         "limit", 128,
+                                         AGING_TEMP_HISTORY_PAGE_MAX_SAMPLES, &limit) ||
+        limit == 0) {
+        factory_send_cmd_response(req, m_request_tick++, req->uri,
+                                  false, ERR_INVALID_PARAM, NULL);
+        return ESP_OK;
+    }
+
+    esp_err_t err = factory_build_temperature_history_param(offset, limit, &param);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to read temperature history: %s", esp_err_to_name(err));
+        factory_send_cmd_response(req, m_request_tick++, req->uri,
+                                  false,
+                                  err == ESP_ERR_NO_MEM ? ERR_NO_MEMORY : ERR_INVALID_STATE,
+                                  NULL);
+        return ESP_OK;
+    }
+
+    factory_send_cmd_response(req, m_request_tick++, req->uri, true, ERR_OK, param);
+    return ESP_OK;
+}
+
 static esp_err_t POST_factory_start_final_test(httpd_req_t * req)
 {
     FinalTestConfig final_cfg;
@@ -936,6 +1517,10 @@ static esp_err_t POST_factory_start_final_test(httpd_req_t * req)
     }
 
     cJSON *j_time = cJSON_GetObjectItem(root, "time");
+    const cJSON *j_eval_window = cJSON_GetObjectItemCaseSensitive(root, "vtEvalSec");
+    cJSON *j_cooling_s = cJSON_GetObjectItem(root, "startup_cooling_s");
+    cJSON *j_cooling_mode = cJSON_GetObjectItem(root, "startup_cooling_mode");
+    cJSON *j_cooling_temp = cJSON_GetObjectItem(root, "startup_cooling_temp_c");
     cJSON *j_freq = cJSON_GetObjectItem(root, "freq");
     cJSON *j_vol  = cJSON_GetObjectItem(root, "vol");
     cJSON *j_power_min  = cJSON_GetObjectItem(root, "power_min");
@@ -948,9 +1533,18 @@ static esp_err_t POST_factory_start_final_test(httpd_req_t * req)
     cJSON *j_error_percentage_target_err_count = cJSON_GetObjectItem(root, "error_percentage_target_err_count");
     cJSON *j_error_percentage_hashrate_min = cJSON_GetObjectItem(root, "error_percentage_hashrate_min");
     cJSON *j_power_target_err_count = cJSON_GetObjectItem(root, "power_target_err_count");
+    cJSON *j_fan_rpm_min = cJSON_GetObjectItem(root, "fan_rpm_min");
+    cJSON *j_fan_rpm_max = cJSON_GetObjectItem(root, "fan_rpm_max");
+    cJSON *j_fan_target_err_count = cJSON_GetObjectItem(root, "fan_target_err_count");
     cJSON *j_pool_detect_timeout = cJSON_GetObjectItem(root, "pool_detect_timeout");
+    cJSON *j_wifi_disconnect_timeout = cJSON_GetObjectItem(root, "wifi_disconnect_timeout");
     cJSON *j_target_temp = cJSON_GetObjectItem(root, "target_temp");
     cJSON *j_is_auto_clear  = cJSON_GetObjectItem(root, "is_auto_clear");
+    cJSON *j_pid_autofanspeed = cJSON_GetObjectItem(root, "pid_autofanspeed");
+    cJSON *j_pid_temptarget = cJSON_GetObjectItem(root, "pid_temptarget");
+    cJSON *j_pid_manual_fan_speed = cJSON_GetObjectItem(root, "pid_manualFanSpeed");
+    cJSON *j_temp_history_enabled = cJSON_GetObjectItem(root, "temp_history_enabled");
+    cJSON *j_temp_history_interval = cJSON_GetObjectItem(root, "temp_history_interval_s");
 
     cJSON *j_stratum_host  = cJSON_GetObjectItem(root, "stratum_host");
     cJSON *j_stratum_port  = cJSON_GetObjectItem(root, "stratum_port");
@@ -984,7 +1578,10 @@ static esp_err_t POST_factory_start_final_test(httpd_req_t * req)
     factory_settings_load_final(&final_cfg);
 
     uint16_t time_min = j_time->valueint;
-    int freq_value = j_freq ? j_freq->valueint : (int)final_cfg.freq_mhz;
+    double freq_value = j_freq ? j_freq->valuedouble : final_cfg.freq_mhz;
+    VoltageTuningConfig tuning;
+    const char *tuning_error = voltage_tuning_config_parse(GLOBAL_STATE, VT_CONFIG_FT, root,
+                                                           FACTORY_TEST_CORE_VOLTAGE_MAX_MV, &tuning);
     int vol_value = j_vol ? j_vol->valueint : final_cfg.voltage_mv;
     float power_min = j_power_min->valuedouble;
     float power_max = j_power_max->valuedouble;
@@ -1005,16 +1602,40 @@ static esp_err_t POST_factory_start_final_test(httpd_req_t * req)
     int power_target_err_count = j_power_target_err_count
                                      ? j_power_target_err_count->valueint
                                      : final_cfg.power_target_err_count;
+    int fan_rpm_min = j_fan_rpm_min ? j_fan_rpm_min->valueint : final_cfg.fan_rpm_min;
+    int fan_rpm_max = j_fan_rpm_max ? j_fan_rpm_max->valueint : final_cfg.fan_rpm_max;
+    int fan_target_err_count = j_fan_target_err_count
+                                   ? j_fan_target_err_count->valueint
+                                   : final_cfg.fan_target_err_count;
     int pool_detect_timeout_s = j_pool_detect_timeout
                                     ? j_pool_detect_timeout->valueint
                                     : final_cfg.pool_detect_timeout_s;
+    int wifi_disconnect_timeout_s = j_wifi_disconnect_timeout
+                                        ? j_wifi_disconnect_timeout->valueint
+                                        : final_cfg.wifi_disconnect_timeout_s;
     int target_temp_c = j_target_temp ? j_target_temp->valueint : final_cfg.target_temp_c;
 
-    if (time_min < 1 ||
+    if ((j_eval_window && !valid_eval_window(j_eval_window, VOLTAGE_TUNING_EVAL_AGING_MIN_S)) ||
+        (j_cooling_s &&
+         (!cJSON_IsNumber(j_cooling_s) || !isfinite(j_cooling_s->valuedouble) ||
+          trunc(j_cooling_s->valuedouble) != j_cooling_s->valuedouble ||
+          j_cooling_s->valuedouble < FACTORY_AGING_STARTUP_COOLING_MIN_S ||
+          j_cooling_s->valuedouble > FACTORY_AGING_STARTUP_COOLING_MAX_S)) ||
+        (j_cooling_mode &&
+         (!cJSON_IsNumber(j_cooling_mode) || !isfinite(j_cooling_mode->valuedouble) ||
+          trunc(j_cooling_mode->valuedouble) != j_cooling_mode->valuedouble ||
+          j_cooling_mode->valuedouble < FACTORY_AGING_STARTUP_COOLING_TIME_ONLY ||
+          j_cooling_mode->valuedouble > FACTORY_AGING_STARTUP_COOLING_TIME_TEMP)) ||
+        (j_cooling_temp &&
+         (!cJSON_IsNumber(j_cooling_temp) || !isfinite(j_cooling_temp->valuedouble) ||
+          j_cooling_temp->valuedouble < FACTORY_AGING_STARTUP_COOLING_TEMP_MIN_C ||
+          j_cooling_temp->valuedouble > FACTORY_AGING_STARTUP_COOLING_TEMP_MAX_C)) ||
+        time_min < 1 ||
         (j_freq && !cJSON_IsNumber(j_freq)) ||
         (j_vol && !cJSON_IsNumber(j_vol)) ||
-        freq_value <= 0 || freq_value >= 800 ||
-        vol_value <= 0 || vol_value >= 1400 ||
+        !isfinite(freq_value) || freq_value < 1 || freq_value > UINT16_MAX ||
+        trunc(freq_value) != freq_value ||
+        vol_value <= 0 || vol_value > FACTORY_TEST_CORE_VOLTAGE_MAX_MV ||
         power_min < 5.0 ||
         power_max <= power_min ||
         ghs_min < 1.0 ||
@@ -1040,15 +1661,62 @@ static esp_err_t POST_factory_start_final_test(httpd_req_t * req)
           j_power_target_err_count->valuedouble != (double)j_power_target_err_count->valueint ||
           power_target_err_count <= 0 ||
           power_target_err_count > UINT16_MAX)) ||
+        (j_fan_rpm_min &&
+         (!cJSON_IsNumber(j_fan_rpm_min) ||
+          j_fan_rpm_min->valuedouble != (double)j_fan_rpm_min->valueint ||
+          fan_rpm_min < 0 || fan_rpm_min > UINT16_MAX)) ||
+        (j_fan_rpm_max &&
+         (!cJSON_IsNumber(j_fan_rpm_max) ||
+          j_fan_rpm_max->valuedouble != (double)j_fan_rpm_max->valueint ||
+          fan_rpm_max < 0 || fan_rpm_max > UINT16_MAX)) ||
+        fan_rpm_max < fan_rpm_min ||
+        (j_fan_target_err_count &&
+         (!cJSON_IsNumber(j_fan_target_err_count) ||
+          j_fan_target_err_count->valuedouble != (double)j_fan_target_err_count->valueint ||
+          fan_target_err_count <= 0 ||
+          fan_target_err_count > UINT16_MAX)) ||
         (j_pool_detect_timeout &&
          (!cJSON_IsNumber(j_pool_detect_timeout) ||
+          !isfinite(j_pool_detect_timeout->valuedouble) ||
+          j_pool_detect_timeout->valuedouble != (double)j_pool_detect_timeout->valueint ||
           j_pool_detect_timeout->valueint <= 0 ||
           j_pool_detect_timeout->valueint > UINT16_MAX)) ||
+        (j_wifi_disconnect_timeout &&
+         (!cJSON_IsNumber(j_wifi_disconnect_timeout) ||
+          j_wifi_disconnect_timeout->valuedouble != (double)j_wifi_disconnect_timeout->valueint ||
+          wifi_disconnect_timeout_s <= 0 ||
+          wifi_disconnect_timeout_s > UINT16_MAX)) ||
         (j_target_temp &&
          (!cJSON_IsNumber(j_target_temp) ||
           j_target_temp->valuedouble != (double)j_target_temp->valueint ||
-          j_target_temp->valueint <= 0 ||
-          j_target_temp->valueint >= 75)) ||
+          j_target_temp->valueint < 0 ||
+          j_target_temp->valueint > 80)) ||
+        (j_temp_target_err_count &&
+         (!cJSON_IsNumber(j_temp_target_err_count) ||
+          !isfinite(j_temp_target_err_count->valuedouble) ||
+          trunc(j_temp_target_err_count->valuedouble) != j_temp_target_err_count->valuedouble ||
+          j_temp_target_err_count->valuedouble < 5 ||
+          j_temp_target_err_count->valuedouble > UINT16_MAX)) ||
+        (j_pid_autofanspeed && !cJSON_IsBool(j_pid_autofanspeed)) ||
+        tuning_error != NULL ||
+        (j_temp_history_enabled && !cJSON_IsBool(j_temp_history_enabled)) ||
+        (j_temp_history_interval &&
+         (!cJSON_IsNumber(j_temp_history_interval) ||
+          !isfinite(j_temp_history_interval->valuedouble) ||
+          trunc(j_temp_history_interval->valuedouble) != j_temp_history_interval->valuedouble ||
+          j_temp_history_interval->valuedouble < AGING_TEMP_HISTORY_INTERVAL_MIN_S ||
+          j_temp_history_interval->valuedouble > AGING_TEMP_HISTORY_INTERVAL_MAX_S)) ||
+        (j_pid_temptarget &&
+         (!cJSON_IsNumber(j_pid_temptarget) ||
+          !isfinite(j_pid_temptarget->valuedouble) ||
+          trunc(j_pid_temptarget->valuedouble) != j_pid_temptarget->valuedouble ||
+          j_pid_temptarget->valuedouble < 35 || j_pid_temptarget->valuedouble > 66)) ||
+        (j_pid_manual_fan_speed &&
+         (!cJSON_IsNumber(j_pid_manual_fan_speed) ||
+          !isfinite(j_pid_manual_fan_speed->valuedouble) ||
+          trunc(j_pid_manual_fan_speed->valuedouble) != j_pid_manual_fan_speed->valuedouble ||
+          j_pid_manual_fan_speed->valuedouble < 0 ||
+          j_pid_manual_fan_speed->valuedouble > 100)) ||
         (j_tls && (!cJSON_IsNumber(j_tls) || j_tls->valueint < 0 || j_tls->valueint > 3)) ||
         (j_cert && (!cJSON_IsString(j_cert) || j_cert->valuestring == NULL)) ||
         (j_fb_tls && (!cJSON_IsNumber(j_fb_tls) || j_fb_tls->valueint < 0 || j_fb_tls->valueint > 3)) ||
@@ -1065,6 +1733,9 @@ static esp_err_t POST_factory_start_final_test(httpd_req_t * req)
 
     final_cfg.enabled = true;
     final_cfg.duration_min = time_min;
+    if (j_cooling_s) final_cfg.startup_cooling_s = (uint16_t)j_cooling_s->valuedouble;
+    if (j_cooling_mode) final_cfg.startup_cooling_mode = (uint16_t)j_cooling_mode->valuedouble;
+    if (j_cooling_temp) final_cfg.startup_cooling_temp_c = (float)j_cooling_temp->valuedouble;
     final_cfg.freq_mhz = freq;
     final_cfg.voltage_mv = vol;
     final_cfg.power_min_w = power_min;
@@ -1077,7 +1748,11 @@ static esp_err_t POST_factory_start_final_test(httpd_req_t * req)
     final_cfg.error_percentage_target_err_count = (uint16_t)error_percentage_target_err_count;
     final_cfg.error_percentage_hashrate_min = error_percentage_hashrate_min;
     final_cfg.power_target_err_count = (uint16_t)power_target_err_count;
+    final_cfg.fan_rpm_min = (uint16_t)fan_rpm_min;
+    final_cfg.fan_rpm_max = (uint16_t)fan_rpm_max;
+    final_cfg.fan_target_err_count = (uint16_t)fan_target_err_count;
     final_cfg.pool_detect_timeout_s = (uint16_t)pool_detect_timeout_s;
+    final_cfg.wifi_disconnect_timeout_s = (uint16_t)wifi_disconnect_timeout_s;
     final_cfg.target_temp_c = (uint16_t)target_temp_c;
 
     if(j_is_auto_clear){
@@ -1088,11 +1763,40 @@ static esp_err_t POST_factory_start_final_test(httpd_req_t * req)
         }
     }
 
-    if(j_temp_target_err_count && cJSON_IsNumber(j_temp_target_err_count) && j_temp_target_err_count->valueint >= 0) {
-        final_cfg.temp_target_err_count = j_temp_target_err_count->valueint;
+    if (j_temp_target_err_count != NULL) {
+        final_cfg.temp_target_err_count = (uint16_t)j_temp_target_err_count->valuedouble;
+    }
+    if (j_temp_history_enabled != NULL) {
+        final_cfg.temp_history_enabled = cJSON_IsTrue(j_temp_history_enabled);
+    }
+    if (j_temp_history_interval != NULL) {
+        final_cfg.temp_history_interval_s = (uint16_t)j_temp_history_interval->valuedouble;
     }
 
+    if (voltage_tuning_config_apply(GLOBAL_STATE, VT_CONFIG_FT, root, FACTORY_TEST_CORE_VOLTAGE_MAX_MV, &tuning)) {
+        cJSON_Delete(root);
+        factory_send_cmd_response(req, m_request_tick++, req->uri, false, ERR_INVALID_PARAM, NULL);
+        return ESP_OK;
+    }
+    if (j_eval_window &&
+        nvs_config_set_u16_sync(NVS_CONFIG_FACTORY_FINAL_TEST_VOLTAGE_TUNING_EVAL_S,
+                                (uint16_t)j_eval_window->valuedouble) != ESP_OK) {
+        cJSON_Delete(root);
+        factory_send_cmd_response(req, m_request_tick++, req->uri, false, ERR_FAIL, NULL);
+        return ESP_OK;
+    }
     factory_settings_save_final(&final_cfg);
+
+    if (j_pid_autofanspeed != NULL) {
+        nvs_config_set_bool(NVS_CONFIG_AUTO_FAN_SPEED, cJSON_IsTrue(j_pid_autofanspeed));
+    }
+    if (j_pid_temptarget != NULL) {
+        nvs_config_set_u16(NVS_CONFIG_TEMP_TARGET, (uint16_t)j_pid_temptarget->valuedouble);
+    }
+    if (j_pid_manual_fan_speed != NULL) {
+        nvs_config_set_u16(NVS_CONFIG_MANUAL_FAN_SPEED,
+                           (uint16_t)j_pid_manual_fan_speed->valuedouble);
+    }
 
     if(cJSON_IsString(j_stratum_host) && j_stratum_host->valuestring != NULL) {
         nvs_config_set_string(NVS_CONFIG_STRATUM_URL, j_stratum_host->valuestring);
@@ -1131,6 +1835,8 @@ static esp_err_t POST_factory_start_final_test(httpd_req_t * req)
         nvs_config_set_string_sync(NVS_CONFIG_FALLBACK_STRATUM_CERT, j_fb_cert->valuestring);
     }
 
+    (void)nvs_config_wait_pending(NVS_CONFIG_ACTION_WAIT_MS);
+
     factory_send_cmd_response(req,
         m_request_tick++,
         req->uri,
@@ -1140,7 +1846,7 @@ static esp_err_t POST_factory_start_final_test(httpd_req_t * req)
 
     cJSON_Delete(root);
 
-    vTaskDelay(2000 / portTICK_PERIOD_MS);
+    vTaskDelay(pdMS_TO_TICKS(200));
 
     esp_restart();
 
@@ -1179,14 +1885,16 @@ static esp_err_t POST_factory_force_final_test_result(httpd_req_t *req)
     cJSON *j_errcode = cJSON_GetObjectItem(root, "errcode");
     cJSON *j_errmsg = cJSON_GetObjectItem(root, "errmsg");
 
-    if (!cJSON_IsNumber(j_errcode) || j_errcode->valueint < 0 || j_errcode->valueint > UINT16_MAX) {
+    if (!cJSON_IsNumber(j_errcode) || !isfinite(j_errcode->valuedouble) ||
+        j_errcode->valuedouble < 0 || j_errcode->valuedouble > UINT32_MAX ||
+        floor(j_errcode->valuedouble) != j_errcode->valuedouble) {
         cJSON_Delete(root);
         factory_send_cmd_response(req, m_request_tick++, req->uri,
                                   false, ERR_INVALID_PARAM, NULL);
         return ESP_OK;
     }
 
-    uint16_t errcode = (uint16_t)j_errcode->valueint;
+    uint32_t errcode = (uint32_t)j_errcode->valuedouble;
     const char *errmsg = (cJSON_IsString(j_errmsg) && j_errmsg->valuestring) ? j_errmsg->valuestring : NULL;
 
     esp_err_t err = final_test_service_force_finish(errcode, errmsg);
@@ -1205,10 +1913,8 @@ static esp_err_t POST_factory_confirm_final_test(httpd_req_t *req)
 {
     esp_err_t err = ESP_ERR_INVALID_ARG;
     int32_t code = ERR_INVALID_STATE;
-    bool update_operating_config = false;
-    uint16_t frequency_mhz = 0;
-    uint16_t voltage_mv = 0;
     cJSON *root = NULL;
+    cJSON *operating = NULL;
 
     if (is_network_allowed(req) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
@@ -1244,36 +1950,58 @@ static esp_err_t POST_factory_confirm_final_test(httpd_req_t *req)
 
         if (j_freq != NULL) {
             if (!cJSON_IsNumber(j_freq) ||
-                j_freq->valueint <= 0 || j_freq->valueint >= 800 ||
+                !isfinite(j_freq->valuedouble) ||
+                j_freq->valuedouble < 1 || j_freq->valuedouble > UINT16_MAX ||
+                trunc(j_freq->valuedouble) != j_freq->valuedouble ||
                 !cJSON_IsNumber(j_vol) ||
-                j_vol->valueint <= 0 || j_vol->valueint >= 1400) {
+                j_vol->valueint <= 0 || j_vol->valueint > FACTORY_TEST_CORE_VOLTAGE_MAX_MV) {
                 code = ERR_INVALID_PARAM;
                 goto send_response;
             }
+        }
 
-            update_operating_config = true;
-            frequency_mhz = (uint16_t)j_freq->valueint;
-            voltage_mv = (uint16_t)j_vol->valueint;
+        const cJSON *enabled = cJSON_GetObjectItem(root, VT_ENABLED_FIELD);
+        if (enabled && !cJSON_IsBool(enabled)) {
+            code = ERR_INVALID_PARAM;
+            goto send_response;
+        }
+
+        // The FT confirmation wire format writes the normal-operation NVS group.
+        const struct { const char *name; const char *setting; } fields[] = {
+            {"freq", "frequency"}, {"vol", "coreVoltage"},
+            {VT_ENABLED_FIELD, VT_ENABLED_FIELD}, {VT_DIRECTION_FIELD, VT_DIRECTION_FIELD},
+            {VT_MIN_VOLTAGE_FIELD, VT_MIN_VOLTAGE_FIELD}, {VT_MAX_VOLTAGE_FIELD, VT_MAX_VOLTAGE_FIELD},
+            {VT_TARGET_TEMP_FIELD, VT_TARGET_TEMP_FIELD},
+            {VT_WARMUP_SECONDS_FIELD, VT_WARMUP_SECONDS_FIELD},
+        };
+        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+            cJSON *item = cJSON_GetObjectItem(root, fields[i].name);
+            if (!item) continue;
+            if (!operating) operating = cJSON_CreateObject();
+            if (!operating || !cJSON_AddItemReferenceToObject(operating, fields[i].setting, item)) {
+                code = ERR_FAIL;
+                goto send_response;
+            }
         }
     }
 
-    if (update_operating_config) {
+    if (operating) {
+        VoltageTuningConfig config;
+        if (voltage_tuning_config_parse(GLOBAL_STATE, VT_CONFIG_NORMAL, operating,
+                                        FACTORY_TEST_CORE_VOLTAGE_MAX_MV, &config)) {
+            code = ERR_INVALID_PARAM;
+            goto send_response;
+        }
         SelfTestModule *self_test = &GLOBAL_STATE->SELF_TEST_MODULE;
         if (!self_test->is_active || self_test->is_pt ||
             !self_test->is_all_finished || !self_test->is_success) {
             goto send_response;
         }
 
-        float old_frequency_mhz = nvs_config_get_float(NVS_CONFIG_ASIC_FREQUENCY);
-        uint16_t old_voltage_mv = nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
-        esp_err_t save_err = nvs_config_set_float_sync(NVS_CONFIG_ASIC_FREQUENCY, frequency_mhz);
-        if (save_err == ESP_OK) {
-            save_err = nvs_config_set_u16_sync(NVS_CONFIG_ASIC_VOLTAGE, voltage_mv);
-        }
-        if (save_err != ESP_OK) {
-            nvs_config_set_float_sync(NVS_CONFIG_ASIC_FREQUENCY, old_frequency_mhz);
-            nvs_config_set_u16_sync(NVS_CONFIG_ASIC_VOLTAGE, old_voltage_mv);
-            code = ERR_FAIL;
+        const char *error = voltage_tuning_config_apply(GLOBAL_STATE, VT_CONFIG_NORMAL, operating,
+                                                        FACTORY_TEST_CORE_VOLTAGE_MAX_MV, &config);
+        if (error) {
+            code = strcmp(error, "storage_error") == 0 ? ERR_FAIL : ERR_INVALID_PARAM;
             goto send_response;
         }
     }
@@ -1284,6 +2012,7 @@ static esp_err_t POST_factory_confirm_final_test(httpd_req_t *req)
     }
 
 send_response:
+    cJSON_Delete(operating);
     cJSON_Delete(root);
     factory_send_cmd_response(req,
                               m_request_tick++,
@@ -1359,8 +2088,7 @@ static esp_err_t POST_led_start(httpd_req_t * req)
 
     httpd_resp_set_type(req, "text/plain");
 
-    GLOBAL_STATE->SYSTEM_MODULE.identify_mode_time_ms = 30000;
-    GLOBAL_STATE->SYSTEM_MODULE.led_status = LED_STATUS_FLASH;
+    SYSTEM_set_identify(&GLOBAL_STATE->SYSTEM_MODULE, true);
 
     factory_send_cmd_response(req,
         m_request_tick++,
@@ -1382,12 +2110,11 @@ static esp_err_t POST_led_stop(httpd_req_t * req)
         return ESP_OK;
     }
 
-    ESP_LOGI(TAG, "Identify mode enabled for 30s");
+    ESP_LOGI(TAG, "Identify mode disabled");
 
     httpd_resp_set_type(req, "text/plain");
 
-    GLOBAL_STATE->SYSTEM_MODULE.identify_mode_time_ms = 500;
-    GLOBAL_STATE->SYSTEM_MODULE.led_status = LED_STATUS_NORMAL;
+    SYSTEM_set_identify(&GLOBAL_STATE->SYSTEM_MODULE, false);
 
     factory_send_cmd_response(req,
         m_request_tick++,
@@ -1410,18 +2137,12 @@ static esp_err_t POST_identify(httpd_req_t * req)
         return ESP_OK;
     }
 
-    ESP_LOGI(TAG, "Identify mode enabled for 30s");
-
     httpd_resp_set_type(req, "text/plain");
 
-    if (GLOBAL_STATE->SYSTEM_MODULE.identify_mode_time_ms > 0) {
-        GLOBAL_STATE->SYSTEM_MODULE.identify_mode_time_ms = 500;
-        GLOBAL_STATE->SYSTEM_MODULE.led_status = LED_STATUS_NORMAL;
-        httpd_resp_send(req, "The device no longer says \"Hi!\".", HTTPD_RESP_USE_STRLEN);
-    } else {
-        GLOBAL_STATE->SYSTEM_MODULE.identify_mode_time_ms = 30000;
-        GLOBAL_STATE->SYSTEM_MODULE.led_status = LED_STATUS_FLASH;
+    if (SYSTEM_toggle_identify(&GLOBAL_STATE->SYSTEM_MODULE)) {
         httpd_resp_send(req, "The device says \"Hi!\" for 30 seconds.", HTTPD_RESP_USE_STRLEN);
+    } else {
+        httpd_resp_send(req, "The device no longer says \"Hi!\".", HTTPD_RESP_USE_STRLEN);
     }
 
     return ESP_OK;
@@ -1453,6 +2174,8 @@ static esp_err_t POST_restart(httpd_req_t * req)
     }
 
     ESP_LOGI(TAG, "Restarting System because of API Request");
+
+    (void)nvs_config_wait_pending(NVS_CONFIG_ACTION_WAIT_MS);
 
     httpd_resp_set_type(req, "text/plain");
 
@@ -1492,12 +2215,85 @@ static const char* esp_reset_reason_to_string(esp_reset_reason_t reason) {
     }
 }
 
+static esp_err_t GET_voltage_tuning_memory(httpd_req_t *req)
+{
+    if (is_network_allowed(req) != ESP_OK)
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
+    if (set_cors_headers(req) != ESP_OK) return httpd_resp_send_500(req);
+    httpd_resp_set_type(req, "application/json");
+    VoltageTuningMemoryList *list = heap_caps_calloc(1, sizeof(*list), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!list) return httpd_resp_send_500(req);
+    esp_err_t err = voltage_tuning_memory_list(list);
+    if (err != ESP_OK) {
+        heap_caps_free(list);
+        ESP_LOGE(TAG, "Voltage memory list failed: %s", esp_err_to_name(err));
+        return httpd_resp_send_500(req);
+    }
+    cJSON *root = cJSON_CreateObject();
+    cJSON *points = root ? cJSON_AddArrayToObject(root, "points") : NULL;
+    bool valid = points && cJSON_AddNumberToObject(root, "capacity", VOLTAGE_TUNING_MEMORY_CAPACITY);
+    for (unsigned i = 0; valid && i < list->count; ++i) {
+        const VoltageTuningMemoryPoint *point = &list->points[i];
+        cJSON *item = cJSON_CreateObject();
+        valid = item && cJSON_AddNumberToObject(item, "frequency_mhz", point->frequency_mhz) &&
+            cJSON_AddNumberToObject(item, "voltage_mv", point->voltage_mv) &&
+            cJSON_AddNumberToObject(item, "ceiling_mv", point->ceiling_mv) &&
+            cJSON_AddNumberToObject(item, "floor_mv", point->floor_mv) &&
+            cJSON_AddNumberToObject(item, "baseline_ghs", point->baseline_ghs);
+        if (valid) valid = cJSON_AddItemToArray(points, item);
+        if (!valid) cJSON_Delete(item);
+    }
+    heap_caps_free(list);
+    char *body = valid ? cJSON_PrintUnformatted(root) : NULL;
+    cJSON_Delete(root);
+    if (!body) return httpd_resp_send_500(req);
+    err = httpd_resp_sendstr(req, body);
+    free(body);
+    return err;
+}
+
+static esp_err_t POST_voltage_tuning_memory(httpd_req_t *req)
+{
+    if (is_network_allowed(req) != ESP_OK)
+        return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
+    if (set_cors_headers(req) != ESP_OK) return httpd_resp_send_500(req);
+    if (req->content_len == 0 || req->content_len > 192)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid memory request");
+    char *body = read_req_body(req);
+    cJSON *input = body && !memchr(body, '\0', req->content_len) ? cJSON_ParseWithOpts(body, NULL, true) : NULL;
+    free(body);
+    const cJSON *action = cJSON_GetObjectItemCaseSensitive(input, "action");
+    const cJSON *frequency = cJSON_GetObjectItemCaseSensitive(input, "frequency_mhz");
+    bool clear = cJSON_IsString(action) && !strcmp(action->valuestring, "clear");
+    bool remove = cJSON_IsString(action) && !strcmp(action->valuestring, "delete");
+    bool valid = cJSON_IsObject(input) && ((clear && !frequency) ||
+                                         (remove && cJSON_IsNumber(frequency)));
+    for (const cJSON *item = valid ? input->child : NULL; item; item = item->next) {
+        if ((item != action && strcmp(item->string, "action") == 0) ||
+            (item != frequency && strcmp(item->string, "frequency_mhz") == 0)) {
+            valid = false;
+            break;
+        }
+    }
+    esp_err_t err = ESP_ERR_INVALID_ARG;
+    if (valid) err = clear ? voltage_tuning_memory_clear() : voltage_tuning_memory_delete(frequency->valuedouble);
+    cJSON_Delete(input);
+    if (!valid || err == ESP_ERR_INVALID_ARG)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid memory action or frequency");
+    if (err == ESP_ERR_NVS_NOT_FOUND)
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Saved voltage point not found");
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Voltage memory update failed: %s", esp_err_to_name(err));
+        return httpd_resp_send_500(req);
+    }
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"success\":true}");
+}
+
 /* Simple handler for getting system handler */
 static esp_err_t GET_system_info(httpd_req_t * req)
 {
     DeviceOperatingConfig device_cfg;
-    FinalTestConfig final_cfg;
-    FinalTestResult final_result;
     if (is_network_allowed(req) != ESP_OK) {
         return httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Unauthorized");
     }
@@ -1527,9 +2323,6 @@ static esp_err_t GET_system_info(httpd_req_t * req)
     float frequency = 0.0f;
     app_version_get(app_version, sizeof(app_version));
     
-    SelfTestModule * self_test = &GLOBAL_STATE->SELF_TEST_MODULE;
-    SelfTestUiModule * self_test_ui = &GLOBAL_STATE->SELF_TEST_UI_MODULE;
-
     uint8_t mac[6];
     esp_wifi_get_mac(WIFI_IF_STA, mac);
     char formattedMac[18];
@@ -1541,98 +2334,50 @@ static esp_err_t GET_system_info(httpd_req_t * req)
     memset(&device_cfg, 0, sizeof(device_cfg));
     factory_settings_load_device_operating(&device_cfg);
     frequency = device_cfg.asic_frequency_mhz;
-    memset(&final_cfg, 0, sizeof(final_cfg));
-    factory_settings_load_final(&final_cfg);
-    memset(&final_result, 0, sizeof(final_result));
-    factory_settings_load_final_result(&final_result);
 
     cJSON * root = cJSON_CreateObject();
-    if(self_test->is_active == true) {
-        cJSON_AddNumberToObject(root, "selfTestActive", 1);
-        cJSON *obj = cJSON_CreateObject();
-        cJSON_AddNumberToObject(obj, "time", self_test->time_min*60);
-        cJSON_AddFloatToObject(obj, "freq", self_test->freq);
-        cJSON_AddNumberToObject(obj, "vol", self_test->voltage);
-        cJSON_AddFloatToObject(obj, "power_min", self_test->power_min);
-        cJSON_AddFloatToObject(obj, "power_max", self_test->power_max);
-        cJSON_AddFloatToObject(obj, "ghs_min", self_test->ghs_min);
-        cJSON_AddFloatToObject(obj, "ghs_max", self_test->ghs_max);
-        cJSON_AddFloatToObject(obj, "errorPercentage_min", self_test->error_percentage_min);
-        cJSON_AddFloatToObject(obj, "errorPercentage_max", self_test->error_percentage_max);
-        cJSON_AddNumberToObject(obj, "errorPercentage_delay", self_test->error_percentage_delay_s);
-        cJSON_AddNumberToObject(obj, "error_percentage_target_err_count", self_test->error_percentage_target_err_count);
-        cJSON_AddFloatToObject(obj, "error_percentage_hashrate_min", self_test->error_percentage_hashrate_min);
-        cJSON_AddNumberToObject(obj, "power_target_err_count", self_test->power_target_err_count);
-        cJSON_AddNumberToObject(obj, "pool_detect_timeout", self_test->pool_detect_timeout_s);
-        cJSON_AddNumberToObject(obj, "target_temp", self_test->target_temp_c);
-        cJSON_AddNumberToObject(obj, "temp_target_err_count", final_cfg.temp_target_err_count);
-        cJSON_AddFloatToObject(obj, "asicFrequency", device_cfg.asic_frequency_mhz);
-        cJSON_AddNumberToObject(obj, "asicVoltage", device_cfg.asic_voltage_mv);
-        cJSON_AddNumberToObject(obj, "is_auto_clear", self_test->is_auto_clear ? 1 : 0);
-        cJSON_AddNumberToObject(obj, "error_code", self_test->error_code);
-        if(self_test_ui->error_msg){
-            cJSON_AddStringToObject(obj, "error_msg", self_test_ui->error_msg);
-        }else{
-            cJSON_AddStringToObject(obj, "error_msg", "null");
-        }
-        cJSON_AddNumberToObject(obj, "is_finished", self_test->is_all_finished);
-        cJSON_AddNumberToObject(obj, "is_success", self_test->is_success);
-        cJSON_AddNumberToObject(obj, "is_confirm", self_test->is_confirm ? 1 : 0);
-        cJSON_AddFloatToObject(obj, "last_ghs", self_test->last_ghs);
-        cJSON_AddFloatToObject(obj, "last_power", self_test->last_power);
-        cJSON_AddNumberToObject(obj, "aging_elapsed", self_test->aging_elapsed_seconds);
-        cJSON_AddItemToObject(root, "selfTestParams", obj);
+    bool self_test_active = false;
+    cJSON *self_test_params = factory_build_ft_result_param(GLOBAL_STATE, &self_test_active);
+    cJSON *ft2_json = factory_build_ft2_result_param();
+    if (root == NULL || self_test_params == NULL || ft2_json == NULL) {
+        cJSON_Delete(root);
+        cJSON_Delete(self_test_params);
+        cJSON_Delete(ft2_json);
+        free(model);
+        free(duid);
+        free(ssid);
+        free(hostname);
+        free(stratumURL);
+        free(fallbackStratumURL);
+        free(stratumCert);
+        free(fallbackStratumCert);
+        free(stratumUser);
+        free(fallbackStratumUser);
+        free(display);
+        httpd_resp_send_500(req);
+        return ESP_OK;
+    }
+    cJSON_AddNumberToObject(root, "selfTestActive", self_test_active ? 1 : 0);
+    const VoltageTuningConfig ft_tuning = voltage_tuning_config_aging_result(GLOBAL_STATE, VT_CONFIG_FT);
+    const VoltageTuningConfig ft2_tuning = voltage_tuning_config_aging_result(GLOBAL_STATE, VT_CONFIG_FT2);
+    cJSON_AddNumberToObject(self_test_params, "vtEvalSec", ft_tuning.evaluation_s);
+    cJSON_AddNumberToObject(ft2_json, "vtEvalSec", ft2_tuning.evaluation_s);
+    cJSON_AddItemToObject(root, "selfTestParams", self_test_params);
+    cJSON_AddItemToObject(root, "finalTest2Params", ft2_json);
+
+    startup_status_snapshot_t startup = startup_status_get(GLOBAL_STATE);
+    cJSON_AddStringToObject(root, "startup_status", startup_status_name(startup.status));
+    if (startup.status == STARTUP_STATUS_VOLTAGE_SCREENING || startup.status == STARTUP_STATUS_STARTING) {
+        cJSON_AddNumberToObject(root, "startup_frequency_mhz", startup.frequency_mhz);
+        cJSON_AddNumberToObject(root, "startup_voltage_mv", startup.voltage_mv);
     } else {
-        cJSON_AddNumberToObject(root, "selfTestActive", 0);
-        cJSON *obj = cJSON_CreateObject();
-        cJSON_AddNumberToObject(obj, "time", final_cfg.duration_min * 60);
-        cJSON_AddFloatToObject(obj, "freq", final_cfg.freq_mhz);
-        cJSON_AddNumberToObject(obj, "vol", final_cfg.voltage_mv);
-        cJSON_AddFloatToObject(obj, "power_min", final_cfg.power_min_w);
-        cJSON_AddFloatToObject(obj, "power_max", final_cfg.power_max_w);
-        cJSON_AddFloatToObject(obj, "ghs_min", final_cfg.ghs_min);
-        cJSON_AddFloatToObject(obj, "ghs_max", final_cfg.ghs_max);
-        cJSON_AddFloatToObject(obj, "errorPercentage_min", final_cfg.error_percentage_min);
-        cJSON_AddFloatToObject(obj, "errorPercentage_max", final_cfg.error_percentage_max);
-        cJSON_AddNumberToObject(obj, "errorPercentage_delay", final_cfg.error_percentage_delay_s);
-        cJSON_AddNumberToObject(obj, "error_percentage_target_err_count", final_cfg.error_percentage_target_err_count);
-        cJSON_AddFloatToObject(obj, "error_percentage_hashrate_min", final_cfg.error_percentage_hashrate_min);
-        cJSON_AddNumberToObject(obj, "power_target_err_count", final_cfg.power_target_err_count);
-        cJSON_AddNumberToObject(obj, "pool_detect_timeout", final_cfg.pool_detect_timeout_s);
-        cJSON_AddNumberToObject(obj, "target_temp", final_cfg.target_temp_c);
-        cJSON_AddNumberToObject(obj, "temp_target_err_count", final_cfg.temp_target_err_count);
-        cJSON_AddFloatToObject(obj, "asicFrequency", device_cfg.asic_frequency_mhz);
-        cJSON_AddNumberToObject(obj, "asicVoltage", device_cfg.asic_voltage_mv);
-        cJSON_AddNumberToObject(obj, "is_auto_clear", final_cfg.auto_clear ? 1 : 0);
-        cJSON_AddNumberToObject(obj, "error_code", self_test->error_code);
-        if(self_test_ui->error_msg){
-            cJSON_AddStringToObject(obj, "error_msg", self_test_ui->error_msg);
-        }else{
-            cJSON_AddStringToObject(obj, "error_msg", "null");
-        }
-        cJSON_AddNumberToObject(obj, "is_finished", 0);
-        cJSON_AddNumberToObject(obj, "is_success", 0);
-        cJSON_AddNumberToObject(obj, "is_confirm", 0);
-        cJSON_AddFloatToObject(obj, "last_ghs", final_result.last_ghs);
-        cJSON_AddFloatToObject(obj, "last_power", final_result.last_power_w);
-        cJSON_AddNumberToObject(obj, "aging_elapsed", 0);
-        cJSON_AddItemToObject(root, "selfTestParams", obj);
+        cJSON_AddNullToObject(root, "startup_frequency_mhz");
+        cJSON_AddNullToObject(root, "startup_voltage_mv");
     }
 
-    FinalTestPowerStatus power_status;
-    final_test_service_get_power_status(GLOBAL_STATE, &power_status);
-    cJSON *power_status_json = cJSON_AddObjectToObject(cJSON_GetObjectItem(root, "selfTestParams"), "power_status");
-    if (power_status_json != NULL) {
-        cJSON_AddNumberToObject(power_status_json, "status", power_status.status);
-        cJSON_AddNumberToObject(power_status_json, "status_vout", power_status.status_vout);
-        cJSON_AddNumberToObject(power_status_json, "status_iout", power_status.status_iout);
-        cJSON_AddNumberToObject(power_status_json, "status_input", power_status.status_input);
-        cJSON_AddNumberToObject(power_status_json, "status_temperature", power_status.status_temperature);
-        cJSON_AddNumberToObject(power_status_json, "status_cml", power_status.status_cml);
-        cJSON_AddNumberToObject(power_status_json, "status_other", power_status.status_other);
-        cJSON_AddNumberToObject(power_status_json, "status_mfr_specific", power_status.status_mfr_specific);
-    }
-
+    if ((startup.status == STARTUP_STATUS_STARTING || startup.status == STARTUP_STATUS_VOLTAGE_SCREENING) &&
+        isfinite(startup.asic_temp_c)) cJSON_AddNumberToObject(root, "startup_asic_temp_c", startup.asic_temp_c);
+    else cJSON_AddNullToObject(root, "startup_asic_temp_c");
     cJSON_AddStringToObject(root, "model", model);
     cJSON_AddStringToObject(root, "duid", duid ? duid : "");
     cJSON_AddFloatToObject(root, "power", GLOBAL_STATE->POWER_MANAGEMENT_MODULE.power);
@@ -1640,6 +2385,18 @@ static esp_err_t GET_system_info(httpd_req_t * req)
     cJSON_AddFloatToObject(root, "current", Power_get_current(GLOBAL_STATE));
     cJSON_AddFloatToObject(root, "temp", GLOBAL_STATE->POWER_MANAGEMENT_MODULE.chip_temp_avg);
     cJSON_AddFloatToObject(root, "temp2", GLOBAL_STATE->POWER_MANAGEMENT_MODULE.chip_temp2_avg);
+    float ambi_temp_init = startup_cooling_get_initial(GLOBAL_STATE);
+    if (isfinite(ambi_temp_init)) {
+        cJSON_AddNumberToObject(root, "ambi_temp_init", round((double)ambi_temp_init * 100.0) / 100.0);
+    } else {
+        cJSON_AddNullToObject(root, "ambi_temp_init");
+    }
+    float ambi_temp = GLOBAL_STATE->POWER_MANAGEMENT_MODULE.ambi_temp;
+    if (isfinite(ambi_temp)) {
+        cJSON_AddFloatToObject(root, "ambi_temp", ambi_temp);
+    } else {
+        cJSON_AddNullToObject(root, "ambi_temp");
+    }
     cJSON_AddFloatToObject(root, "vrTemp", GLOBAL_STATE->POWER_MANAGEMENT_MODULE.vr_temp);
     cJSON_AddNumberToObject(root, "maxPower", GLOBAL_STATE->DEVICE_CONFIG.family.max_power);
     cJSON_AddNumberToObject(root, "nominalVoltage", GLOBAL_STATE->DEVICE_CONFIG.family.nominal_voltage);
@@ -1737,7 +2494,9 @@ static esp_err_t GET_system_info(httpd_req_t * req)
 
     cJSON_AddStringToObject(root, "appVersion", app_version);
     cJSON_AddStringToObject(root, "version", esp_app_get_description()->version);
-    cJSON_AddStringToObject(root, "axeOSVersion", axeOSVersion);
+    cJSON_AddStringToObject(root, "webVersion", webVersion);
+    // Legacy Web clients still read axeOSVersion. Both expose the actual WWW version.
+    cJSON_AddStringToObject(root, "axeOSVersion", webVersion);
 
     cJSON_AddStringToObject(root, "idfVersion", esp_get_idf_version());
     char hardware_version[48] = {0};
@@ -1749,6 +2508,19 @@ static esp_err_t GET_system_info(httpd_req_t * req)
     cJSON_AddBoolToObject(root, "bindUser", nvs_config_get_bool(NVS_CONFIG_HTTP_SERVER_BIND_USER));
     cJSON_AddNumberToObject(root, "overheat_mode", nvs_config_get_bool(NVS_CONFIG_OVERHEAT_MODE));
     cJSON_AddNumberToObject(root, "overclockEnabled", nvs_config_get_bool(NVS_CONFIG_OVERCLOCK_ENABLED));
+    cJSON_AddBoolToObject(root, "voltageTuningEnabled", nvs_config_get_bool(NVS_CONFIG_VOLTAGE_TUNING_ENABLED));
+    cJSON_AddBoolToObject(root, "voltageTuningForcesAutoFan", true);
+    cJSON_AddNumberToObject(root, "vtEvalSec", nvs_config_get_u16(NVS_CONFIG_VOLTAGE_TUNING_EVAL_S));
+    const VoltageTuningConfig normal_tuning = voltage_tuning_config_get(VT_CONFIG_NORMAL);
+    cJSON_AddNumberToObject(root, VT_TARGET_TEMP_FIELD, normal_tuning.target_temp_c);
+    cJSON_AddNumberToObject(self_test_params, VT_TARGET_TEMP_FIELD, ft_tuning.target_temp_c);
+    cJSON_AddNumberToObject(ft2_json, VT_TARGET_TEMP_FIELD, ft2_tuning.target_temp_c);
+    if (voltage_tuning_supported(GLOBAL_STATE)) {
+        voltage_tuning_config_add_screening_json(root, &normal_tuning);
+        voltage_tuning_config_add_screening_json(self_test_params, &ft_tuning);
+        voltage_tuning_config_add_screening_json(ft2_json, &ft2_tuning);
+    }
+    cJSON_AddNumberToObject(root, "vtStage", voltage_tuning_get_stage(GLOBAL_STATE));
     cJSON_AddStringToObject(root, "display", display);
     cJSON_AddNumberToObject(root, "rotation", nvs_config_get_u16(NVS_CONFIG_ROTATION));
     cJSON_AddNumberToObject(root, "invertscreen", nvs_config_get_bool(NVS_CONFIG_INVERT_SCREEN));
@@ -1759,6 +2531,8 @@ static esp_err_t GET_system_info(httpd_req_t * req)
     cJSON_AddFloatToObject(root, "fanspeed", GLOBAL_STATE->POWER_MANAGEMENT_MODULE.fan_perc);
     cJSON_AddNumberToObject(root, "manualFanSpeed", nvs_config_get_u16(NVS_CONFIG_MANUAL_FAN_SPEED));
     cJSON_AddNumberToObject(root, "minFanSpeed", nvs_config_get_u16(NVS_CONFIG_MIN_FAN_SPEED));
+    cJSON_AddBoolToObject(root, "factorySerialEnabled", usb_serial_jtag_enabled());
+    cJSON_AddBoolToObject(root, "factorySerialRunning", usb_serial_jtag_running());
     cJSON_AddNumberToObject(root, "temptarget", device_cfg.temp_target_c);
     cJSON_AddNumberToObject(root, "fanrpm", GLOBAL_STATE->POWER_MANAGEMENT_MODULE.fan_rpm);
     cJSON_AddNumberToObject(root, "fan2rpm", GLOBAL_STATE->POWER_MANAGEMENT_MODULE.fan2_rpm);
@@ -2113,7 +2887,8 @@ esp_err_t POST_WWW_update(httpd_req_t * req)
 
     httpd_resp_sendstr(req, "WWW update complete\n");
 
-    readAxeOSVersion();
+    // Reload the new WWW version on reboot; do not mutate the cache while cloud
+    // tasks may still be reading it.
 
     snprintf(GLOBAL_STATE->SYSTEM_MODULE.firmware_update_status, 20, "Finished...");
     http_upgrade_report("successed", 0, req->content_len, req->content_len, 100);
@@ -2262,7 +3037,10 @@ esp_err_t start_rest_server(void * pvParameters)
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.stack_size = 8192;
     config.max_open_sockets = 20;
-    config.max_uri_handlers = 39;
+    // Keep headroom for the three theme handlers and the final API/static
+    // wildcard handlers. If this table fills, the Web UI route is registered
+    // last and would otherwise silently fall through to the 404 redirect.
+    config.max_uri_handlers = 48;
     config.close_fn = websocket_close_fn;
     config.lru_purge_enable = true;
 
@@ -2288,6 +3066,22 @@ esp_err_t start_rest_server(void * pvParameters)
         .user_ctx = rest_context
     };
     httpd_register_uri_handler(server, &system_info_get_uri);
+
+    httpd_uri_t voltage_memory_get_uri = {
+        .uri = "/api/system/voltage-tuning", .method = HTTP_GET,
+        .handler = GET_voltage_tuning_memory, .user_ctx = rest_context,
+    };
+    httpd_uri_t voltage_memory_post_uri = {
+        .uri = "/api/system/voltage-tuning", .method = HTTP_POST,
+        .handler = POST_voltage_tuning_memory, .user_ctx = rest_context,
+    };
+    httpd_uri_t voltage_memory_options_uri = {
+        .uri = "/api/system/voltage-tuning", .method = HTTP_OPTIONS,
+        .handler = handle_options_request,
+    };
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &voltage_memory_get_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &voltage_memory_post_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &voltage_memory_options_uri));
 
     httpd_uri_t system_binding_get_uri = {
         .uri = "/api/system/binding",
@@ -2354,6 +3148,48 @@ esp_err_t start_rest_server(void * pvParameters)
         .user_ctx = NULL
     };
     httpd_register_uri_handler(server, &factory_start_final_test_options_uri);
+
+    httpd_uri_t factory_config_final_test_uri = {
+        .uri = "/api/v1/config_final_test", .method = HTTP_POST,
+        .handler = POST_factory_config_final_test,
+        .user_ctx = rest_context
+    };
+    httpd_register_uri_handler(server, &factory_config_final_test_uri);
+
+    httpd_uri_t factory_config_final_test_options_uri = {
+        .uri = "/api/v1/config_final_test", .method = HTTP_OPTIONS,
+        .handler = handle_options_request,
+        .user_ctx = NULL
+    };
+    httpd_register_uri_handler(server, &factory_config_final_test_options_uri);
+
+    httpd_uri_t factory_config_final_test2_uri = {
+        .uri = "/api/v1/config_final_test2", .method = HTTP_POST,
+        .handler = POST_factory_config_final_test2,
+        .user_ctx = rest_context
+    };
+    httpd_register_uri_handler(server, &factory_config_final_test2_uri);
+
+    httpd_uri_t factory_config_final_test2_options_uri = {
+        .uri = "/api/v1/config_final_test2", .method = HTTP_OPTIONS,
+        .handler = handle_options_request,
+        .user_ctx = NULL
+    };
+    httpd_register_uri_handler(server, &factory_config_final_test2_options_uri);
+
+    httpd_uri_t factory_temperature_history_uri = {
+        .uri = "/api/v1/temperature_history", .method = HTTP_GET,
+        .handler = GET_factory_temperature_history,
+        .user_ctx = rest_context
+    };
+    httpd_register_uri_handler(server, &factory_temperature_history_uri);
+
+    httpd_uri_t factory_temperature_history_options_uri = {
+        .uri = "/api/v1/temperature_history", .method = HTTP_OPTIONS,
+        .handler = handle_options_request,
+        .user_ctx = NULL
+    };
+    httpd_register_uri_handler(server, &factory_temperature_history_options_uri);
 
     httpd_uri_t factory_force_final_test_result_uri = {
         .uri = "/api/v1/stop_final_test", .method = HTTP_POST,
@@ -2511,7 +3347,8 @@ esp_err_t start_rest_server(void * pvParameters)
             .handler = rest_recovery_handler, 
             .user_ctx = rest_context
         };
-        httpd_register_uri_handler(server, &recovery_implicit_get_uri);
+        REST_CHECK(httpd_register_uri_handler(server, &recovery_implicit_get_uri) == ESP_OK,
+                   "Register recovery wildcard handler failed", err_handlers);
 
     } else {
         httpd_uri_t api_common_uri = {
@@ -2520,7 +3357,8 @@ esp_err_t start_rest_server(void * pvParameters)
             .handler = rest_api_common_handler,
             .user_ctx = rest_context
         };
-        httpd_register_uri_handler(server, &api_common_uri);
+        REST_CHECK(httpd_register_uri_handler(server, &api_common_uri) == ESP_OK,
+                   "Register API wildcard handler failed", err_handlers);
         /* URI handler for getting web server files */
         httpd_uri_t common_get_uri = {
             .uri = "/*", 
@@ -2528,10 +3366,13 @@ esp_err_t start_rest_server(void * pvParameters)
             .handler = rest_common_get_handler, 
             .user_ctx = rest_context
         };
-        httpd_register_uri_handler(server, &common_get_uri);
+        REST_CHECK(httpd_register_uri_handler(server, &common_get_uri) == ESP_OK,
+                   "Register static file wildcard handler failed", err_handlers);
     }
 
-    httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, http_404_error_handler);
+    REST_CHECK(httpd_register_err_handler(server, HTTPD_404_NOT_FOUND,
+                                          http_404_error_handler) == ESP_OK,
+               "Register HTTP 404 handler failed", err_handlers);
 
     // Start websocket log handler thread
     xTaskCreateWithCaps(websocket_task, "websocket_task", 8192, server, 2, NULL, MALLOC_CAP_SPIRAM);
@@ -2541,6 +3382,9 @@ esp_err_t start_rest_server(void * pvParameters)
     start_dns_server(&dns_config);
 
     return ESP_OK;
+err_handlers:
+    httpd_stop(server);
+    server = NULL;
 err_start:
     free(rest_context);
 err:

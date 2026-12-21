@@ -36,6 +36,8 @@ static const DisplayConfig display_configs[] = {
 esp_err_t display_init(void * pvParameters);
 esp_err_t display_on(bool display_on);
 esp_err_t display_deinit_for_upgrade(void);
+/* Call from the existing screen poll under the LVGL lock. */
+void display_retry_refresh(void);
 const DisplayConfig * get_display_config(const char * name);
 
 #endif /* DISPLAY_H_ */

@@ -17,8 +17,16 @@ extern "C" {
 
 #define FACTORY_TEST_DETAIL_JSON_LEN 256
 
+typedef enum {
+    FACTORY_TEST_MODE_NONE = 0,
+    FACTORY_TEST_MODE_PT = 1U << 0,
+    FACTORY_TEST_MODE_FT = 1U << 1,
+    FACTORY_TEST_MODE_FT2 = 1U << 2,
+} factory_test_mode_t;
+
 typedef struct {
     float asic_temp_c;
+    float ambi_temp;
     uint16_t core_voltage_mv;
     uint16_t fan_speed_rpm;
     float core_power_w;
@@ -48,6 +56,9 @@ typedef struct {
 
 esp_err_t factory_session_init(GlobalState *global_state);
 GlobalState *factory_session_get_global_state(void);
+void factory_session_set_active_mode(factory_test_mode_t mode);
+factory_test_mode_t factory_session_get_active_mode(void);
+const char *factory_test_mode_to_str(factory_test_mode_t mode);
 
 factory_test_result_t *factory_session_results(void);
 factory_test_result_t *factory_session_result(factory_test_item_t item);

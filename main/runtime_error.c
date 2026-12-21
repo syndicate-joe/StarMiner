@@ -1,6 +1,8 @@
+#include "startup_cooling.h"
 #include "runtime_error.h"
 
 #include <ctype.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +23,7 @@
 #include "mqtt/mqtt_client.h"
 #include "nvs_config.h"
 #include "power/TPS546.h"
+#include "power/power.h"
 
 #define TAG "runtime_error"
 
@@ -37,7 +40,6 @@
 #define TEMP_HIGH_CLEAR_MS SEC_MS(15)
 #define ASIC_TEMP_HIGH_DELTA_C 10.0f
 #define ASIC_TEMP_HIGH_CLEAR_DELTA_C 5.0f
-#define VR_TEMP_HIGH_WARN_C 90.0f
 #define POWER_DEBOUNCE_MS SEC_MS(2)
 #define POWER_CLEAR_MS SEC_MS(10)
 #define CHIP_NO_RESPONSE_MS SEC_MS(30)
@@ -164,7 +166,8 @@ static bool runtime_should_report_mining_errors(const GlobalState *state)
     }
     const SystemModule *system = &state->SYSTEM_MODULE;
     const PowerManagementModule *pm = &state->POWER_MANAGEMENT_MODULE;
-    return !system->sleep_mode_active && !pm->disabled && system->control_enable;
+    return !startup_cooling_is_starting(state) &&
+           !system->sleep_mode_active && !pm->disabled && system->control_enable;
 }
 
 static bool runtime_should_report_service_errors(const GlobalState *state)
@@ -482,8 +485,9 @@ static void update_thermal_errors(const GlobalState *state, bool service_gate, u
     }
 
     bool vr_valid = valid_runtime_temp(pm->vr_temp);
-    bool vr_high = service_gate && vr_valid && pm->vr_temp > VR_TEMP_HIGH_WARN_C;
-    bool vr_clear_ready = !service_gate || !vr_valid || pm->vr_temp < VR_TEMP_HIGH_WARN_C;
+    float vr_warn_limit = Power_get_vreg_temp_warn_limit(state);
+    bool vr_high = service_gate && vr_valid && pm->vr_temp > vr_warn_limit;
+    bool vr_clear_ready = !service_gate || !vr_valid || pm->vr_temp < vr_warn_limit;
     if (!s_runtime_error->vr_temperature_high_latched && vr_high) {
         s_runtime_error->vr_temperature_high_latched = true;
     } else if (s_runtime_error->vr_temperature_high_latched && vr_clear_ready) {
@@ -528,11 +532,12 @@ static void update_thermal_errors(const GlobalState *state, bool service_gate, u
 
 static void update_chip_errors(const GlobalState *state, bool work, uint64_t now)
 {
+    const HashrateMonitorModule *monitor = &state->HASHRATE_MONITOR_MODULE;
     if (!work ||
         !state->ASIC_initalized ||
-        !state->HASHRATE_MONITOR_MODULE.is_initialized ||
-        !state->HASHRATE_MONITOR_MODULE.total_measurement ||
-        !state->HASHRATE_MONITOR_MODULE.error_measurement) {
+        !monitor->is_initialized ||
+        !monitor->primary_measurement ||
+        !monitor->error_measurement) {
         for (uint8_t i = 0; i < state->DEVICE_CONFIG.family.asic_count && i < 8; i++) {
             char code[8];
             snprintf(code, sizeof(code), "3610%u", (unsigned)(i + 1));
@@ -547,13 +552,19 @@ static void update_chip_errors(const GlobalState *state, bool work, uint64_t now
     }
 
     for (uint8_t i = 0; i < asic_count; i++) {
-        const measurement_t *total = &state->HASHRATE_MONITOR_MODULE.total_measurement[i];
-        const measurement_t *error = &state->HASHRATE_MONITOR_MODULE.error_measurement[i];
+        const measurement_t *primary = &monitor->primary_measurement[i];
+        const measurement_t *error = &monitor->error_measurement[i];
         char code[8];
         char reason[RUNTIME_ERROR_REASON_LEN];
 
-        float error_percent = total->hashrate > 0.0f ? (error->hashrate / total->hashrate) * 100.0f : 0.0f;
-        bool nonce_abnormal = total->hashrate > 0.0f && error_percent >= CHIP_NONCE_ERROR_THRESHOLD_PERCENT;
+        const uint32_t poll_ms = primary->fast_poll ? HASHRATE_MONITOR_QUICK_POLL_MS : HASHRATE_MONITOR_POLL_RATE_MS;
+        bool valid_hashrate = isfinite(primary->hashrate) &&
+            (primary->hashrate > 0.0f ||
+             (primary->hashrate == 0.0f && monitor->has_8c_diagnostics &&
+              (uint32_t)((uint32_t)now - primary->time_ms) <= 2U * poll_ms &&
+              hashrate_monitor_counter_pair_valid(primary, error)));
+        bool nonce_abnormal = valid_hashrate &&
+            hashrate_monitor_error_percentage(primary->hashrate, error->hashrate) >= CHIP_NONCE_ERROR_THRESHOLD_PERCENT;
         snprintf(code, sizeof(code), "3610%u", (unsigned)(i + 1));
         snprintf(reason, sizeof(reason), "chip %u nonce abnormal", (unsigned)(i + 1));
         emit_eval(code, reason, nonce_abnormal, CHIP_NONCE_DEBOUNCE_MS, CHIP_NONCE_DEBOUNCE_MS, now);

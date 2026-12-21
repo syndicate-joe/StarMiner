@@ -16,6 +16,7 @@
 #include "http_client/http_client.h"
 #include "http_server.h"
 #include "app_version.h"
+#include "device_config.h"
 #include "nvs_config.h"
 #include "system.h"
 #include "vcore.h"
@@ -1230,12 +1231,19 @@ static bool upgrade_info_target_matches(const upgrade_image_info_t *upgrade)
 
     char *current_hw = nvs_config_get_string(NVS_CONFIG_BOARD_VERSION);
     char *current_model = nvs_config_get_string(NVS_CONFIG_DEVICE_MODEL);
-    bool hw_matches = current_hw && strcasecmp(current_hw, upgrade->hw_version) == 0;
+    const char *ota_hw = current_hw;
+    /* Revision 5 reports 602a-5 despite the shared 601a NVS profile.
+     * Review this exception when adding future 602a hardware revisions. */
+    if (current_hw && strcasecmp(current_hw, "601a") == 0 && device_config_is_hw_version_v5()) {
+        ota_hw = "602a";
+    }
+    bool hw_matches = ota_hw && strcasecmp(ota_hw, upgrade->hw_version) == 0;
     bool model_matches = current_model && strcasecmp(current_model, upgrade->model) == 0;
     if (!hw_matches || !model_matches) {
         ESP_LOGW(TAG,
-                 "upgrade skip: target mismatch current_hw=%s upgrade_hw=%s current_model=%s upgrade_model=%s",
+                 "upgrade skip: target mismatch current_hw=%s ota_hw=%s upgrade_hw=%s current_model=%s upgrade_model=%s",
                  current_hw ? current_hw : "",
+                 ota_hw ? ota_hw : "",
                  upgrade->hw_version,
                  current_model ? current_model : "",
                  upgrade->model);

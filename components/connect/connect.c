@@ -68,6 +68,9 @@ static TimerHandle_t ip_acquire_timer = NULL;
 static TimerHandle_t wifi_reconnect_timer = NULL;
 
 static bool is_auto_opening_ap = true;
+// Fail closed until app_main has explicitly selected ordinary operation.
+// Written once before Wi-Fi tasks start; never inferred from an unset test mode.
+static bool s_softap_allowed = false;
 static bool is_reinit_sta_in_progress = false;
 static bool is_scanning = false;
 static bool restore_ap_mode_after_scan = false;
@@ -80,6 +83,7 @@ static bool s_sntp_started = false;
 static GlobalState *s_sntp_global_state = NULL;
 static char s_ntp_server_storage[SNTP_MAX_SERVERS][NTP_SERVER_NAME_MAX_LEN];
 static portMUX_TYPE s_wifi_diag_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_wifi_reconnect_attempt_count = 0;
 static wifi_diag_snapshot_t s_wifi_diag = {
     .state = WIFI_DIAG_NOT_CONFIGURED,
     .reason_code = 0,
@@ -101,6 +105,20 @@ static void schedule_wifi_reconnect(GlobalState *global_state, uint32_t delay_ms
 static void wifi_reconnect_timer_cb(TimerHandle_t xTimer);
 static void wifi_softap_on(void);
 static void wifi_softap_off(void);
+
+void wifi_allow_softap_in_normal_mode(void)
+{
+    s_softap_allowed = true;
+}
+
+// All mode changes go through this gate, including scan restoration and reinit.
+static esp_err_t wifi_set_mode_with_ap_policy(wifi_mode_t mode)
+{
+    if (!s_softap_allowed && (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA)) {
+        mode = WIFI_MODE_STA;
+    }
+    return esp_wifi_set_mode(mode);
+}
 
 static void wifi_diag_set(wifi_diag_state_t state, int reason_code, int8_t rssi, const char *reason)
 {
@@ -315,6 +333,9 @@ static uint32_t get_wifi_retry_delay_ms(int retry_num)
 
 static void ensure_wifi_apsta_for_recovery(void)
 {
+    if (!s_softap_allowed) {
+        return;
+    }
     wifi_mode_t mode = WIFI_MODE_NULL;
     esp_err_t err = esp_wifi_get_mode(&mode);
     if (err != ESP_OK) {
@@ -399,6 +420,12 @@ static void wifi_reconnect_timer_cb(TimerHandle_t xTimer)
     strcpy(global_state->SYSTEM_MODULE.wifi_status, "Reconnecting...");
     ESP_LOGI(TAG, "Retrying Wi-Fi connection...");
 
+    portENTER_CRITICAL(&s_wifi_diag_mux);
+    if (s_wifi_reconnect_attempt_count < UINT32_MAX) {
+        s_wifi_reconnect_attempt_count++;
+    }
+    portEXIT_CRITICAL(&s_wifi_diag_mux);
+
     esp_err_t err = esp_wifi_connect();
     if (err == ESP_OK || err == ESP_ERR_WIFI_CONN || err == ESP_ERR_WIFI_STATE) {
         if (err != ESP_OK) {
@@ -411,6 +438,17 @@ static void wifi_reconnect_timer_cb(TimerHandle_t xTimer)
         ESP_LOGW(TAG, "esp_wifi_connect failed from reconnect timer: %s", esp_err_to_name(err));
         schedule_wifi_reconnect(global_state, get_wifi_retry_delay_ms(s_retry_num), "connect call failed");
     }
+}
+
+uint32_t wifi_get_reconnect_attempt_count(void)
+{
+    uint32_t count;
+
+    portENTER_CRITICAL(&s_wifi_diag_mux);
+    count = s_wifi_reconnect_attempt_count;
+    portEXIT_CRITICAL(&s_wifi_diag_mux);
+
+    return count;
 }
 
 esp_err_t get_wifi_current_rssi(int8_t *rssi)
@@ -458,7 +496,7 @@ esp_err_t wifi_scan(wifi_ap_record_simple_t *ap_records, uint16_t *ap_count)
             return err;
         }
 
-        err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        err = wifi_set_mode_with_ap_policy(WIFI_MODE_APSTA);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "Failed to switch Wi-Fi mode to APSTA for scan: %s", esp_err_to_name(err));
             is_scanning = false;
@@ -480,7 +518,7 @@ esp_err_t wifi_scan(wifi_ap_record_simple_t *ap_records, uint16_t *ap_count)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Wi-Fi scan start failed with error: %s", esp_err_to_name(err));
         if (restore_ap_mode_after_scan) {
-            esp_err_t restore_err = esp_wifi_set_mode(WIFI_MODE_AP);
+            esp_err_t restore_err = wifi_set_mode_with_ap_policy(WIFI_MODE_AP);
             if (restore_err != ESP_OK) {
                 ESP_LOGW(TAG, "Failed to restore Wi-Fi mode to AP after scan failure: %s", esp_err_to_name(restore_err));
             }
@@ -495,7 +533,7 @@ esp_err_t wifi_scan(wifi_ap_record_simple_t *ap_records, uint16_t *ap_count)
         retries_remaining--;
         if (retries_remaining == 0) {
             if (restore_ap_mode_after_scan) {
-                esp_err_t restore_err = esp_wifi_set_mode(WIFI_MODE_AP);
+                esp_err_t restore_err = wifi_set_mode_with_ap_policy(WIFI_MODE_AP);
                 if (restore_err != ESP_OK) {
                     ESP_LOGW(TAG, "Failed to restore Wi-Fi mode to AP after scan timeout: %s", esp_err_to_name(restore_err));
                 }
@@ -563,7 +601,7 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
                 ap_number = record_count;
             }
             if (restore_ap_mode_after_scan) {
-                esp_err_t err = esp_wifi_set_mode(WIFI_MODE_AP);
+                esp_err_t err = wifi_set_mode_with_ap_policy(WIFI_MODE_AP);
                 if (err != ESP_OK) {
                     ESP_LOGW(TAG, "Failed to restore Wi-Fi mode to AP after scan: %s", esp_err_to_name(err));
                 } else {
@@ -580,6 +618,9 @@ static void event_handler(void * arg, esp_event_base_t event_base, int32_t event
         }
 
         if (event_id == WIFI_EVENT_STA_START) {
+            if (!has_configured_sta_ssid(GLOBAL_STATE)) {
+                return;
+            }
             if (is_reinit_sta_in_progress) {
                 ESP_LOGI(TAG, "STA_START during reinit, skip auto-connect");
                 return;
@@ -767,7 +808,7 @@ void toggle_wifi_softap(void)
 
 static void wifi_softap_off(void)
 {
-    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+    esp_err_t err = wifi_set_mode_with_ap_policy(WIFI_MODE_STA);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "wifi_softap_off: esp_wifi_set_mode(STA) failed: %s", esp_err_to_name(err));
     }
@@ -775,7 +816,10 @@ static void wifi_softap_off(void)
 
 static void wifi_softap_on(void)
 {
-    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (!s_softap_allowed) {
+        return;
+    }
+    esp_err_t err = wifi_set_mode_with_ap_policy(WIFI_MODE_APSTA);
     if (err == ESP_ERR_WIFI_STOP_STATE) {
         ESP_LOGW(TAG, "wifi_softap_on: Wi-Fi is stopped, trying esp_wifi_start()");
         esp_err_t start_err = esp_wifi_start();
@@ -783,7 +827,7 @@ static void wifi_softap_on(void)
             ESP_LOGW(TAG, "wifi_softap_on: esp_wifi_start failed: %s", esp_err_to_name(start_err));
             return;
         }
-        err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        err = wifi_set_mode_with_ap_policy(WIFI_MODE_APSTA);
     }
 
     if (err != ESP_OK) {
@@ -839,7 +883,7 @@ esp_err_t wifi_reinit_sta(GlobalState *GLOBAL_STATE, const char * wifi_ssid, con
 
     if (mode != WIFI_MODE_STA && mode != WIFI_MODE_APSTA) {
         ESP_LOGI(TAG, "wifi_reinit_sta: current mode=%d, switching to APSTA", mode);
-        err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        err = wifi_set_mode_with_ap_policy(WIFI_MODE_APSTA);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "wifi_reinit_sta: esp_wifi_set_mode(APSTA) failed: %s", esp_err_to_name(err));
             is_reinit_sta_in_progress = false;
@@ -1013,10 +1057,12 @@ void wifi_init(void * pvParameters)
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
 
-    wifi_softap_on();
+    ESP_ERROR_CHECK(wifi_set_mode_with_ap_policy(WIFI_MODE_APSTA));
 
-    /* Initialize AP */
-    wifi_init_softap(GLOBAL_STATE);
+    /* Test boots never create or configure a SoftAP interface. */
+    if (s_softap_allowed) {
+        wifi_init_softap(GLOBAL_STATE);
+    }
 
     GLOBAL_STATE->SYSTEM_MODULE.ssid = nvs_config_get_string(NVS_CONFIG_WIFI_SSID);
 
@@ -1026,7 +1072,11 @@ void wifi_init(void * pvParameters)
         strcpy(GLOBAL_STATE->SYSTEM_MODULE.wifi_status, "Wi-Fi not configured");
         wifi_diag_set(WIFI_DIAG_NOT_CONFIGURED, 0, -128, "wifi is not configured");
 
-        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+        if (!s_softap_allowed) {
+            ESP_ERROR_CHECK(ensure_sta_netif_and_dhcp());
+        }
+
+        ESP_ERROR_CHECK(wifi_set_mode_with_ap_policy(WIFI_MODE_AP));
 
         /* Start WiFi */
         ESP_ERROR_CHECK(esp_wifi_start());

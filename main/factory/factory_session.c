@@ -1,11 +1,13 @@
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
 #include "factory/factory_session.h"
+#include "usb_serial_jtag/usb_serial_jtag.h"
 
 typedef struct {
     char screen_msg[128];
@@ -15,6 +17,7 @@ typedef struct {
     FactoryTelemetry telemetry;
     FactoryFanCalibrationResult fan_calibration_result;
     factory_test_item_t current_test_item;
+    factory_test_mode_t active_mode;
     SemaphoreHandle_t lock;
     GlobalState *global_state;
 } FactorySession;
@@ -36,6 +39,14 @@ static void factory_session_unlock(void)
 
 esp_err_t factory_session_init(GlobalState *global_state)
 {
+    if (s_factory_session_initialized) {
+        if (factory_session_lock()) {
+            s_factory_session.global_state = global_state;
+            factory_session_unlock();
+        }
+        return ESP_OK;
+    }
+
     SemaphoreHandle_t lock = s_factory_session.lock;
 
     if (lock == NULL) {
@@ -57,6 +68,46 @@ esp_err_t factory_session_init(GlobalState *global_state)
     }
 
     return ESP_OK;
+}
+
+void factory_session_set_active_mode(factory_test_mode_t mode)
+{
+    if (!s_factory_session_initialized || !factory_session_lock()) {
+        return;
+    }
+    s_factory_session.active_mode = mode;
+    factory_session_unlock();
+    /* USB policy reads the session mode while holding its own I/O lock.
+     * Start reception before test initialization/offline waits, without
+     * reversing that lock order or depending on the power management task. */
+    usb_serial_jtag_poll();
+}
+
+factory_test_mode_t factory_session_get_active_mode(void)
+{
+    factory_test_mode_t mode = FACTORY_TEST_MODE_NONE;
+
+    if (!s_factory_session_initialized || !factory_session_lock()) {
+        return mode;
+    }
+    mode = s_factory_session.active_mode;
+    factory_session_unlock();
+    return mode;
+}
+
+const char *factory_test_mode_to_str(factory_test_mode_t mode)
+{
+    switch (mode) {
+        case FACTORY_TEST_MODE_PT:
+            return "PT";
+        case FACTORY_TEST_MODE_FT:
+            return "FT";
+        case FACTORY_TEST_MODE_FT2:
+            return "FT2";
+        case FACTORY_TEST_MODE_NONE:
+        default:
+            return "NONE";
+    }
 }
 
 GlobalState *factory_session_get_global_state(void)
@@ -210,12 +261,20 @@ void factory_session_set_screen_message(const char *message)
         return;
     }
 
+    SelfTestUiModule *self_test_ui = &s_factory_session.global_state->SELF_TEST_UI_MODULE;
+    if (!self_test_ui_text_lock(self_test_ui, pdMS_TO_TICKS(SELF_TEST_UI_LOCK_TIMEOUT_MS))) {
+        ESP_LOGW("factory_session", "Self-test UI text lock timeout; screen message unchanged");
+        factory_session_unlock();
+        return;
+    }
+
     memset(s_factory_session.screen_msg, 0, sizeof(s_factory_session.screen_msg));
     if (message != NULL) {
         snprintf(s_factory_session.screen_msg, sizeof(s_factory_session.screen_msg), "%s", message);
     }
 
-    s_factory_session.global_state->SELF_TEST_UI_MODULE.message = s_factory_session.screen_msg;
+    self_test_ui->message = s_factory_session.screen_msg;
+    self_test_ui_text_unlock(self_test_ui);
     factory_session_unlock();
 }
 
@@ -234,6 +293,8 @@ FactoryTelemetry factory_session_get_telemetry(void)
         factory_session_unlock();
     }
 
+    GlobalState *state = factory_session_get_global_state();
+    telemetry.ambi_temp = state ? state->POWER_MANAGEMENT_MODULE.ambi_temp : NAN;
     return telemetry;
 }
 

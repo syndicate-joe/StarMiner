@@ -1,4 +1,5 @@
 #include "thermal.h"
+#include <math.h>
 
 #include "esp_log.h"
 #include "esp_check.h"
@@ -138,6 +139,11 @@ float Thermal_get_chip_temp_sensor(GlobalState * GLOBAL_STATE)
         return TMP1075_read_temperature(0);
     }
     return -1;
+}
+
+float Thermal_get_ambient_temp(const DeviceConfig *device_config)
+{
+    return device_config->EMC2101 ? EMC2101_get_ambient_temp() : NAN;
 }
 
 float Thermal_get_chip_temp2(GlobalState * GLOBAL_STATE)

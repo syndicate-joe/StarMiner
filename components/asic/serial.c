@@ -10,6 +10,7 @@
 #include "soc/uart_struct.h"
 
 #include "serial.h"
+#include "asic.h"
 #include "utils.h"
 
 #define ECHO_TEST_TXD (17)
@@ -51,11 +52,10 @@ esp_err_t SERIAL_set_baud(int baud)
     ESP_LOGI(TAG, "Changing UART baud to %i", baud);
 
     // Make sure that we are done writing before setting a new baudrate.
-    ESP_ERROR_CHECK_WITHOUT_ABORT(uart_wait_tx_done(UART_NUM_1, 1000 / portTICK_PERIOD_MS));
+    esp_err_t err = uart_wait_tx_done(UART_NUM_1, pdMS_TO_TICKS(1000));
+    if (err != ESP_OK) return err;
 
-    ESP_ERROR_CHECK_WITHOUT_ABORT(uart_set_baudrate(UART_NUM_1, baud));
-
-    return ESP_OK;
+    return uart_set_baudrate(UART_NUM_1, baud);
 }
 
 int SERIAL_send(uint8_t *data, int len, bool debug)
@@ -76,7 +76,20 @@ int SERIAL_send(uint8_t *data, int len, bool debug)
 /// @return number of bytes read, or -1 on error
 int16_t SERIAL_rx(uint8_t *buf, uint16_t size, uint16_t timeout_ms)
 {
-    int16_t bytes_read = uart_read_bytes(UART_NUM_1, buf, size, timeout_ms / portTICK_PERIOD_MS);
+    // Short waits let tuning drain an in-flight receiver without changing frame timeout.
+    int16_t bytes_read = 0;
+    TickType_t start = xTaskGetTickCount();
+    TickType_t timeout = pdMS_TO_TICKS(timeout_ms);
+    do {
+        if (!ASIC_io_allowed()) return 0;
+        TickType_t elapsed = xTaskGetTickCount() - start;
+        TickType_t left = elapsed < timeout ? timeout - elapsed : 0;
+        TickType_t slice = left < pdMS_TO_TICKS(100) ? left : pdMS_TO_TICKS(100);
+        int n = uart_read_bytes(UART_NUM_1, buf + bytes_read, size - bytes_read, slice);
+        if (!ASIC_io_allowed()) return 0;
+        if (n < 0) return -1;
+        bytes_read += n;
+    } while (bytes_read < size && (xTaskGetTickCount() - start) < timeout);
 
     #if BM1397_SERIALRX_DEBUG || BM1366_SERIALRX_DEBUG || BM1368_SERIALRX_DEBUG || BM1370_SERIALRX_DEBUG
     size_t buff_len = 0;

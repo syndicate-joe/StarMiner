@@ -51,6 +51,27 @@ const HOME_CHART_DATA_SOURCES = 'HOME_CHART_DATA_SOURCES';
 export class HomeComponent implements OnInit, OnDestroy {
   public messages: ISystemMessage[] = [];
 
+  public startupMessage(info: ISystemInfo): string | null {
+    if (info.startup_status === 'cooling') {
+      const ambient = typeof info.ambi_temp === 'number' && Number.isFinite(info.ambi_temp)
+        ? info.ambi_temp.toFixed(1) : '--';
+      return `Cooling — Ambient: ${ambient} °C. Cooling in progress. Please wait.`;
+    }
+    if (info.startup_status === 'voltage_screening' || info.startup_status === 'starting') {
+      const frequency = typeof info.startup_frequency_mhz === 'number' && Number.isFinite(info.startup_frequency_mhz)
+        ? `${info.startup_frequency_mhz} MHz` : '-- MHz';
+      const voltage = typeof info.startup_voltage_mv === 'number' && Number.isFinite(info.startup_voltage_mv)
+        ? `${info.startup_voltage_mv} mV` : '-- mV';
+      const temperature = typeof info.startup_asic_temp_c === 'number' && Number.isFinite(info.startup_asic_temp_c)
+        ? info.startup_asic_temp_c.toFixed(1) : '--';
+      const starting = info.startup_status === 'starting';
+      const explanation = starting ? 'Initializing the ASIC and ramping up frequency. Please wait.'
+        : 'No optimal operating voltage is saved for this frequency. Searching normally. Please wait.';
+      return `${starting ? 'Starting' : 'VolScanning'} — ${frequency}, set ${voltage}, ASIC ${temperature} °C. ${explanation}`;
+    }
+    return null;
+  }
+
   public info$!: Observable<ISystemInfo>;
   public stats$!: Observable<ISystemStatistics>;
   public pools$!: Observable<SelectItem<PoolLabel>[]>;
@@ -634,7 +655,7 @@ export class HomeComponent implements OnInit, OnDestroy {
     updateMessage(!!info.power_fault, 'POWER_FAULT', 'error', `${info.power_fault} Check your Power Supply.`);
     updateMessage(!info.frequency || info.frequency < 400, 'FREQUENCY_LOW', 'warn', 'Device frequency is set low - See settings');
     updateMessage(!!info.isUsingFallbackStratum, 'FALLBACK_STRATUM', 'warn', 'Using fallback pool - Share stats reset. Check Pool Settings and / or reboot Device.');
-    updateMessage(info.version !== info.axeOSVersion, 'VERSION_MISMATCH', 'warn', `Firmware (${info.version}) and AxeOS (${info.axeOSVersion}) versions do not match. Please make sure to update both www.bin and esp-miner.bin.`);
+    updateMessage(info.version !== info.webVersion, 'VERSION_MISMATCH', 'warn', `Firmware (${info.version}) and AxeOS (${info.webVersion}) versions do not match. Please make sure to update both www.bin and esp-miner.bin.`);
   }
 
   private calculateEfficiency(info: ISystemInfo, key: 'hashRate' | 'expectedHashrate'): number {

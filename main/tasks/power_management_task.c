@@ -1,3 +1,4 @@
+#include "startup_cooling.h"
 #include <string.h>
 #include <time.h>
 #include <ctype.h>
@@ -15,6 +16,8 @@
 #include "serial.h"
 #include "TPS546.h"
 #include "vcore.h"
+#include "voltage_tuning.h"
+#include "voltage_tuning_config.h"
 #include "thermal.h"
 #include "PID.h"
 #include "power.h"
@@ -28,6 +31,7 @@
 #include "work_queue.h"
 #include "system.h"
 #include "factory/factory_settings.h"
+#include "usb_serial_jtag/usb_serial_jtag.h"
 
 #define EPSILON 0.0001f
 #define POLL_RATE 1800
@@ -49,10 +53,78 @@
 static const char * TAG = "power_management";
 static TaskHandle_t s_power_management_task_handle = NULL;
 static volatile bool s_schedule_check_requested = false;
+static portMUX_TYPE s_tuning_fan_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_tuning_fan_active;
+static float s_tuning_fan_start_temperature = NAN;
+static float s_tuning_fan_temperature = NAN;
+
+void POWER_MANAGEMENT_set_tuning_fan_recovery(bool active, float start_temperature)
+{
+    portENTER_CRITICAL(&s_tuning_fan_mux);
+    bool ended = s_tuning_fan_active && !active;
+    s_tuning_fan_active = active;
+    s_tuning_fan_start_temperature = start_temperature;
+    s_tuning_fan_temperature = NAN;
+    portEXIT_CRITICAL(&s_tuning_fan_mux);
+    if (ended && s_power_management_task_handle) xTaskNotifyGive(s_power_management_task_handle);
+}
+
+void POWER_MANAGEMENT_publish_tuning_temperature(float temperature)
+{
+    if (!isfinite(temperature) || temperature < 0.0f || temperature > THROTTLE_TEMP) return;
+    bool resumed = false;
+    portENTER_CRITICAL(&s_tuning_fan_mux);
+    if (s_tuning_fan_active) {
+        const bool tracking = isfinite(s_tuning_fan_temperature);
+        resumed = !tracking && isfinite(s_tuning_fan_start_temperature) &&
+            temperature > s_tuning_fan_start_temperature;
+        if (tracking || resumed) s_tuning_fan_temperature = temperature;
+    }
+    portEXIT_CRITICAL(&s_tuning_fan_mux);
+    if (resumed) {
+        ESP_LOGI(TAG, "Tuning fan hold ended during ramp: ASIC %.2f C", temperature);
+        if (s_power_management_task_handle) xTaskNotifyGive(s_power_management_task_handle);
+    }
+}
+
+static bool tuning_fan_temperature(float *temperature)
+{
+    portENTER_CRITICAL(&s_tuning_fan_mux);
+    bool active = s_tuning_fan_active;
+    if (active) *temperature = s_tuning_fan_temperature;
+    portEXIT_CRITICAL(&s_tuning_fan_mux);
+    return active;
+}
+
+static bool refresh_asic_temperatures(GlobalState *state)
+{
+    PowerManagementModule *pm = &state->POWER_MANAGEMENT_MODULE;
+    // The recovery owner publishes filtered ramp samples. Do not race its
+    // sensor reads; return only overheat observed by this runtime sample.
+    if (!ASIC_io_allowed() || !VCORE_control_try_lock()) return false;
+    bool overheat = false;
+    if (ASIC_io_allowed()) {
+        pm->chip_temp_avg = Thermal_get_chip_temp(state);
+        pm->chip_temp2_avg = Thermal_get_chip_temp2(state);
+        overheat = pm->chip_temp_avg > THROTTLE_TEMP || pm->chip_temp2_avg > THROTTLE_TEMP;
+    }
+    VCORE_control_unlock();
+    return overheat;
+}
+
+static uint16_t recovery_voltage_mv(const GlobalState *state, uint16_t previous_mv)
+{
+    uint16_t reduced = previous_mv > ASIC_REDUCTION ? previous_mv - ASIC_REDUCTION : 1000;
+    if (state->DEVICE_CONFIG.TPS546) {
+        unsigned domains = state->DEVICE_CONFIG.family.voltage_domains;
+        float minimum = ceilf(TPS546_get_vout_min() * 1000.0f / (domains ? domains : 1));
+        if (reduced < minimum) reduced = (uint16_t)minimum;
+    }
+    return reduced;
+}
 
 double pid_input = 0.0;
 double pid_output = 0.0;
-double min_fan_pct;
 double pid_setPoint;
 double pid_p = 15.0;        
 double pid_i = 0.2;
@@ -122,37 +194,20 @@ static bool is_scheduled_work_mode_enabled(void)
     return nvs_config_get_u16(NVS_CONFIG_COMMON_WORK_MODE) == 1 && has_any_scheduled_config();
 }
 
-static void load_active_frequency_voltage(GlobalState *GLOBAL_STATE, float *frequency_out, uint16_t *voltage_out)
+void POWER_MANAGEMENT_get_active_settings(const GlobalState *GLOBAL_STATE, float *frequency_out, uint16_t *voltage_out)
 {
-    DeviceOperatingConfig device_cfg;
-    float frequency = 0.0f;
-    uint16_t voltage = 0;
-
-    memset(&device_cfg, 0, sizeof(device_cfg));
-    factory_settings_load_device_operating(&device_cfg);
-    frequency = device_cfg.asic_frequency_mhz;
-    voltage = device_cfg.asic_voltage_mv;
-
-    if (GLOBAL_STATE->SELF_TEST_MODULE.is_active) {
-        FinalTestConfig final_cfg;
-
-        memset(&final_cfg, 0, sizeof(final_cfg));
-        factory_settings_load_final(&final_cfg);
-
-        if (final_cfg.freq_mhz > 0.0f) {
-            frequency = final_cfg.freq_mhz;
-        }
-        if (final_cfg.voltage_mv > 0) {
-            voltage = final_cfg.voltage_mv;
-        }
+    const VoltageTuningConfig config = voltage_tuning_config_active(GLOBAL_STATE);
+    float frequency = config.frequency;
+    uint16_t voltage = config.target;
+    if (GLOBAL_STATE->SELF_TEST_MODULE.is_active && GLOBAL_STATE->SELF_TEST_MODULE.is_pt) {
+        const VoltageTuningConfig normal = voltage_tuning_config_get(VT_CONFIG_NORMAL);
+        FactoryPtConfig pt_cfg = {0};
+        factory_settings_load_pt(&pt_cfg);
+        frequency = pt_cfg.freq_mhz > 0.0f ? pt_cfg.freq_mhz : normal.frequency;
+        voltage = pt_cfg.voltage_mv > 0 ? pt_cfg.voltage_mv : normal.fixed_voltage;
     }
-
-    if (frequency_out) {
-        *frequency_out = frequency;
-    }
-    if (voltage_out) {
-        *voltage_out = voltage;
-    }
+    if (frequency_out) *frequency_out = frequency;
+    if (voltage_out) *voltage_out = voltage;
 }
 
 static void read_scheduled_window(int index, scheduled_window_t *window)
@@ -429,9 +484,14 @@ static void log_scheduled_windows_once_per_minute(const struct tm *tm_now)
     }
 }
 
+static bool aging_ignores_schedule(const GlobalState *state)
+{
+    return state != NULL && state->SELF_TEST_MODULE.is_active && !state->SELF_TEST_MODULE.is_pt;
+}
+
 static void apply_sleep_state_from_scheduler(GlobalState *GLOBAL_STATE)
 {
-    if (!GLOBAL_STATE || GLOBAL_STATE->SYSTEM_MODULE.sleep_mode_active ||
+    if (!GLOBAL_STATE || aging_ignores_schedule(GLOBAL_STATE) || GLOBAL_STATE->SYSTEM_MODULE.sleep_mode_active ||
         GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update) {
         return;
     }
@@ -442,13 +502,23 @@ static void apply_sleep_state_from_scheduler(GlobalState *GLOBAL_STATE)
 
 static void apply_power_on_from_scheduler(GlobalState *GLOBAL_STATE)
 {
-    if (!GLOBAL_STATE || !GLOBAL_STATE->SYSTEM_MODULE.sleep_mode_active ||
-        GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update) {
+    if (!GLOBAL_STATE || aging_ignores_schedule(GLOBAL_STATE) ||
+        GLOBAL_STATE->SYSTEM_MODULE.is_firmware_update || startup_cooling_blocks_power(GLOBAL_STATE)) {
+        return;
+    }
+
+    const bool resume_startup = startup_cooling_is_starting(GLOBAL_STATE);
+    if (resume_startup && !GLOBAL_STATE->SYSTEM_MODULE.is_connected) return;
+    if (!SYSTEM_resume_scheduled_power_on(GLOBAL_STATE)) return;
+
+    // On the first boot main is still waiting to initialize the ASIC. Wake it
+    // directly instead of rebooting and repeating startup setup.
+    if (resume_startup) {
+        ESP_LOGI(TAG, "Scheduled ON triggered, continuing initial startup");
         return;
     }
 
     ESP_LOGI(TAG, "Scheduled ON triggered, restarting system");
-    SYSTEM_prepare_for_power_on_restart(GLOBAL_STATE);
 
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.fan_perc = 100;
     if (Thermal_set_fan_percent(&GLOBAL_STATE->DEVICE_CONFIG, 1.0f) != ESP_OK) {
@@ -464,7 +534,7 @@ static void reconcile_scheduled_state_now_with_time(GlobalState *GLOBAL_STATE,
                                                     const char *tz_name,
                                                     int tz_offset_seconds)
 {
-    if (!GLOBAL_STATE || !tm_now || !tz_name) {
+    if (!GLOBAL_STATE || aging_ignores_schedule(GLOBAL_STATE) || !tm_now || !tz_name) {
         return;
     }
 
@@ -551,7 +621,7 @@ void POWER_MANAGEMENT_init_frequency(void * pvParameters)
     GlobalState * GLOBAL_STATE = (GlobalState *) pvParameters;
     float frequency = 0.0f;
 
-    load_active_frequency_voltage(GLOBAL_STATE, &frequency, NULL);
+    POWER_MANAGEMENT_get_active_settings(GLOBAL_STATE, &frequency, NULL);
 
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.frequency_value = frequency;
     GLOBAL_STATE->POWER_MANAGEMENT_MODULE.expected_hashrate = expected_hashrate(GLOBAL_STATE, frequency);
@@ -559,6 +629,22 @@ void POWER_MANAGEMENT_init_frequency(void * pvParameters)
     char expected_hashrate_str[16] = {0};
     suffixString(GLOBAL_STATE->POWER_MANAGEMENT_MODULE.expected_hashrate * 1e6, expected_hashrate_str, sizeof(expected_hashrate_str), 0);
     ESP_LOGI(TAG, "ASIC Frequency: %g MHz, Expected hashrate: %sH/s", frequency, expected_hashrate_str);
+}
+
+static void update_fan_control_settings(GlobalState *state, bool live_min_fan, uint16_t startup_min_fan)
+{
+    PowerManagementModule *pm = &state->POWER_MANAGEMENT_MODULE;
+    const bool forced_auto = voltage_tuning_forces_auto_fan(state);
+
+    pm->auto_ctrl = forced_auto || nvs_config_get_bool(NVS_CONFIG_AUTO_FAN_SPEED);
+    pm->target_temp = forced_auto ? voltage_tuning_config_target_temp(state) : nvs_config_get_u16(NVS_CONFIG_TEMP_TARGET);
+    pid_setPoint = pm->target_temp;
+    if (forced_auto) {
+        pm->min_duty = live_min_fan ? FAN_DEFAULT_MIN_PERCENT_V5 : FAN_DEFAULT_MIN_PERCENT;
+    } else {
+        pm->min_duty = live_min_fan && !state->SELF_TEST_MODULE.is_active
+            ? nvs_config_get_u16(NVS_CONFIG_MIN_FAN_SPEED) : startup_min_fan;
+    }
 }
 
 void POWER_MANAGEMENT_task(void * pvParameters)
@@ -573,25 +659,19 @@ void POWER_MANAGEMENT_task(void * pvParameters)
 
     POWER_MANAGEMENT_init_frequency(GLOBAL_STATE);
     
-    float last_asic_frequency = power_management->frequency_value;
 
     DeviceOperatingConfig device_cfg;
-    memset(&device_cfg, 0, sizeof(device_cfg));
-    factory_settings_load_device_operating(&device_cfg);
-    pid_setPoint = (double)device_cfg.temp_target_c;
-    min_fan_pct = (double)nvs_config_get_u16(NVS_CONFIG_MIN_FAN_SPEED);
-    power_management->target_temp = (float)pid_setPoint;
-    power_management->min_duty = (uint16_t)min_fan_pct;
-    power_management->auto_ctrl = nvs_config_get_bool(NVS_CONFIG_AUTO_FAN_SPEED);
+    const bool live_min_fan = device_config_is_hw_version_v5();
+    const uint16_t startup_min_fan = nvs_config_get_u16(NVS_CONFIG_MIN_FAN_SPEED);
+    update_fan_control_settings(GLOBAL_STATE, live_min_fan, startup_min_fan);
 
     // Initialize PID controller with pid_d_startup and PID_REVERSE directly
     pid_init(&pid, &pid_input, &pid_output, &pid_setPoint, pid_p, pid_i, pid_d_startup, PID_P_ON_E, PID_REVERSE);
     pid_set_sample_time(&pid, POLL_RATE - 1); // Sample time in ms
-    pid_set_output_limits(&pid, min_fan_pct, 100);
+    pid_set_output_limits(&pid, power_management->min_duty, 100);
     pid_set_mode(&pid, AUTOMATIC);        // This calls pid_initialize() internally
 
     vTaskDelay(500 / portTICK_PERIOD_MS);
-    uint16_t last_core_voltage = 0.0;
 
     uint16_t last_known_asic_voltage = 0;
     float last_known_asic_frequency = 0.0;
@@ -602,14 +682,14 @@ void POWER_MANAGEMENT_task(void * pvParameters)
     uint32_t unsynced_log_tick = 0;
 
     while (1) {
-        /* RESET_BOOT-based power gating removed. */
+        usb_serial_jtag_poll();
 
         if (s_schedule_check_requested) {
             s_schedule_check_requested = false;
             reconcile_scheduled_state_now(GLOBAL_STATE, "api_trigger_async");
         }
 
-        if (is_scheduled_work_mode_enabled() && sys_module->lastClockSync > 0) {
+        if (!aging_ignores_schedule(GLOBAL_STATE) && is_scheduled_work_mode_enabled() && sys_module->lastClockSync > 0) {
             time_t now_utc = time(NULL);
             char tz_name[32] = {0};
             int tz_offset_seconds = get_timezone_offset_seconds_cached(tz_name, sizeof(tz_name));
@@ -670,7 +750,7 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             }
             previous_sod = now_sod;
         } else {
-            if (nvs_config_get_u16(NVS_CONFIG_COMMON_WORK_MODE) == 1 && sys_module->lastClockSync == 0) {
+            if (!aging_ignores_schedule(GLOBAL_STATE) && nvs_config_get_u16(NVS_CONFIG_COMMON_WORK_MODE) == 1 && sys_module->lastClockSync == 0) {
                 uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
                 if ((now_ms - unsynced_log_tick) >= 30000U) {
                     ESP_LOGW(TAG, "scheduler waiting clock sync (work_mode=scheduled, lastClockSync=0)");
@@ -680,21 +760,27 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             previous_sod = -1;
         }
 
-        // Refresh PID setpoint from NVS in case it was changed via API
-        memset(&device_cfg, 0, sizeof(device_cfg));
-        factory_settings_load_device_operating(&device_cfg);
-        pid_setPoint = (double)device_cfg.temp_target_c;
-        power_management->target_temp = (float)pid_setPoint;
-        power_management->min_duty = nvs_config_get_u16(NVS_CONFIG_MIN_FAN_SPEED);
-        power_management->auto_ctrl = nvs_config_get_bool(NVS_CONFIG_AUTO_FAN_SPEED);
+        // Scheduling stays live during cooling. Its ON path respects the same
+        // supply gate, and periodic reconciliation retries after capture.
+        if (startup_cooling_poll(GLOBAL_STATE)) {
+            const int delay_ms = power_management->startup_ambient_attempts_remaining > 0
+                ? STARTUP_AMBIENT_SAMPLE_DELAY_MS : STARTUP_COOLING_POLL_MS;
+            vTaskDelay(pdMS_TO_TICKS(delay_ms));
+            continue;
+        }
+        (void)asic_handle_voltage_tuning_failure(GLOBAL_STATE);
+
+        update_fan_control_settings(GLOBAL_STATE, live_min_fan, startup_min_fan);
         bool sleep_mode = power_management->disabled || sys_module->sleep_mode_active;
 
         power_management->voltage = Power_get_input_voltage(GLOBAL_STATE);
         power_management->core_voltage_mv = VCORE_get_voltage_mv(GLOBAL_STATE);
         power_management->current = Power_get_current(GLOBAL_STATE);
         power_management->power = Power_get_power(GLOBAL_STATE);
+        power_management->ambi_temp = Thermal_get_ambient_temp(&GLOBAL_STATE->DEVICE_CONFIG);
 
         if (sleep_mode) {
+            const int sleep_poll_ms = POLL_RATE;
             if (!last_sleep_mode && sys_module->sleep_fan_fullspeed_time_ms <= 0) {
                 sys_module->sleep_fan_fullspeed_time_ms = 30000;
             }
@@ -708,7 +794,7 @@ void POWER_MANAGEMENT_task(void * pvParameters)
                 if (Thermal_set_fan_percent(&GLOBAL_STATE->DEVICE_CONFIG, 1.0f) != ESP_OK) {
                     exit(EXIT_FAILURE);
                 }
-                sys_module->sleep_fan_fullspeed_time_ms -= POLL_RATE;
+                sys_module->sleep_fan_fullspeed_time_ms -= sleep_poll_ms;
                 if (sys_module->sleep_fan_fullspeed_time_ms < 0) {
                     sys_module->sleep_fan_fullspeed_time_ms = 0;
                 }
@@ -717,7 +803,7 @@ void POWER_MANAGEMENT_task(void * pvParameters)
                     sys_module->control_enable = true;
                     ESP_LOGI(TAG, "control_enable -> true (source=sleep steady)");
                 }
-                uint16_t min_fan = power_management->min_duty;
+                uint16_t min_fan = nvs_config_get_u16(NVS_CONFIG_MIN_FAN_SPEED);
                 power_management->fan_perc = min_fan;
                 if (Thermal_set_fan_percent(&GLOBAL_STATE->DEVICE_CONFIG, min_fan / 100.0f) != ESP_OK) {
                     exit(EXIT_FAILURE);
@@ -727,12 +813,11 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             // Keep telemetry real-time in sleep mode as well.
             power_management->fan_rpm = Thermal_get_fan_speed(&GLOBAL_STATE->DEVICE_CONFIG);
             power_management->fan2_rpm = Thermal_get_fan2_speed(&GLOBAL_STATE->DEVICE_CONFIG);
-            power_management->chip_temp_avg = Thermal_get_chip_temp(GLOBAL_STATE);
-            power_management->chip_temp2_avg = Thermal_get_chip_temp2(GLOBAL_STATE);
+            refresh_asic_temperatures(GLOBAL_STATE);
             power_management->vr_temp = Power_get_vreg_temp(GLOBAL_STATE);
 
             last_sleep_mode = true;
-            vTaskDelay(POLL_RATE / portTICK_PERIOD_MS);
+            vTaskDelay(pdMS_TO_TICKS(sleep_poll_ms));
             continue;
         }
         if (last_sleep_mode) {
@@ -742,15 +827,15 @@ void POWER_MANAGEMENT_task(void * pvParameters)
 
         power_management->fan_rpm = Thermal_get_fan_speed(&GLOBAL_STATE->DEVICE_CONFIG);
         power_management->fan2_rpm = Thermal_get_fan2_speed(&GLOBAL_STATE->DEVICE_CONFIG);
-        power_management->chip_temp_avg = Thermal_get_chip_temp(GLOBAL_STATE);
-        power_management->chip_temp2_avg = Thermal_get_chip_temp2(GLOBAL_STATE);
+        bool asic_overheat = refresh_asic_temperatures(GLOBAL_STATE);
 
         power_management->vr_temp = Power_get_vreg_temp(GLOBAL_STATE);
-        bool asic_overheat = 
-            power_management->chip_temp_avg > THROTTLE_TEMP
-            || power_management->chip_temp2_avg > THROTTLE_TEMP;
         
-        if (!power_management->disabled && (power_management->vr_temp > TPS546_THROTTLE_TEMP || asic_overheat) && (power_management->frequency_value > 50 || power_management->voltage > 1000)) {
+        bool frequency_overheat = asic_take_frequency_overheat();
+        const float vr_shutdown_temp = Power_get_vreg_temp_limit(GLOBAL_STATE);
+        if (!power_management->disabled && (frequency_overheat ||
+            ((power_management->vr_temp > vr_shutdown_temp || asic_overheat) &&
+             (power_management->frequency_value > 50 || power_management->voltage > 1000)))) {
             if (power_management->chip_temp2_avg > 0) {
                 ESP_LOGE(TAG, "OVERHEAT! VR: %fC ASIC1: %fC ASIC2: %fC", power_management->vr_temp, power_management->chip_temp_avg, power_management->chip_temp2_avg);
             } else {
@@ -767,6 +852,9 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             memset(&device_cfg, 0, sizeof(device_cfg));
             factory_settings_load_device_operating(&device_cfg);
             last_known_asic_voltage = device_cfg.asic_voltage_mv;
+            if (!GLOBAL_STATE->SELF_TEST_MODULE.is_active) {
+                POWER_MANAGEMENT_get_active_settings(GLOBAL_STATE, NULL, &last_known_asic_voltage);
+            }
             last_known_asic_frequency = device_cfg.asic_frequency_mhz;
 
             nvs_config_set_bool(NVS_CONFIG_AUTO_FAN_SPEED, false);
@@ -782,11 +870,13 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             int cooling_cycles = 0;
             const int MIN_COOLING_CYCLES = 6; // Minimum 30 seconds cooling
             
+            // Keep the original 95 C recovery limit even when shutdown is raised.
             while (cooling_cycles < MIN_COOLING_CYCLES || power_management->vr_temp > TPS546_THROTTLE_TEMP - 10) {
                 vTaskDelay(5000 / portTICK_PERIOD_MS); // Wait 5 seconds
                 cooling_cycles++;
                 
                 power_management->vr_temp = Power_get_vreg_temp(GLOBAL_STATE);
+                power_management->ambi_temp = Thermal_get_ambient_temp(&GLOBAL_STATE->DEVICE_CONFIG);
                 
                 // Only check ASIC temps if they're valid (not using ASIC thermal diode)
                 if (asic_temp_valid) {
@@ -807,17 +897,20 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             }
             ESP_LOGI(TAG, "Temperature normalized after %d cooling cycles. Reinitializing ASIC...", cooling_cycles);
             
-            uint16_t reduced_voltage = last_known_asic_voltage > ASIC_REDUCTION ? last_known_asic_voltage - ASIC_REDUCTION : 1000;
+            uint16_t reduced_voltage = recovery_voltage_mv(GLOBAL_STATE, last_known_asic_voltage);
             float reduced_asic_frequency = last_known_asic_frequency > ASIC_REDUCTION ? last_known_asic_frequency - ASIC_REDUCTION : 400.0;
             
             device_cfg.asic_voltage_mv = reduced_voltage;
             device_cfg.asic_frequency_mhz = reduced_asic_frequency;
-            factory_settings_save_device_frequency_voltage(&device_cfg);
+            if (factory_settings_save_device_frequency_voltage(&device_cfg) != ESP_OK) {
+                ESP_LOGE(TAG, "Could not persist thermal recovery operating point");
+                power_management->disabled = true;
+                GLOBAL_STATE->ASIC_initalized = false;
+                continue;
+            }
             
             ESP_LOGI(TAG, "Restoring core voltage to %umV = %.3fV (reduced from %umV = %.3fV)...",
                      reduced_voltage, reduced_voltage/1000.0, last_known_asic_voltage, last_known_asic_voltage/1000.0);
-            VCORE_set_voltage(GLOBAL_STATE, (double)reduced_voltage / 1000.0);
-            vTaskDelay(500 / portTICK_PERIOD_MS); // Wait for voltage to stabilize
             
             ESP_LOGI(TAG, "Stopping ASIC tasks...");
             // Mark ASIC as uninitialized to stop any tasks from trying to use UART
@@ -837,20 +930,29 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             if (chip_count > 0) {
                 // Frequency reduction will now be applied by normal power management loop
                 ESP_LOGI(TAG, "Resuming normal operation. Reduced frequency (%.0f MHz) will be applied automatically.", reduced_asic_frequency);
+            } else {
+                continue; // Do not apply another voltage/frequency after a failed recovery.
             }
         }
 
         //enable the PID auto control for the FAN if set
         if (power_management->auto_ctrl) {
-            if (power_management->chip_temp_avg >= 0) { // Ignore invalid temperature readings (-1)
-                if (power_management->chip_temp2_avg > power_management->chip_temp_avg) {
-                    pid_input = power_management->chip_temp2_avg;
-                } else {
-                    pid_input = power_management->chip_temp_avg;
+            float temperature = power_management->chip_temp_avg;
+            const bool io_allowed = ASIC_io_allowed();
+            const bool recovering = tuning_fan_temperature(&temperature);
+            const bool holding = recovering && !isfinite(temperature);
+            if (!holding && pid.outMin != power_management->min_duty) {
+                pid_set_output_limits(&pid, power_management->min_duty, 100);
+            }
+            if (temperature >= 0.0f && (recovering || io_allowed)) {
+                if (!recovering && power_management->chip_temp2_avg > temperature) {
+                    temperature = power_management->chip_temp2_avg;
                 }
+                pid_input = temperature;
                 
-                // Hold and Ramp logic for startup D value
-                if (pid_startup_phase) {
+                // Recovery can notify this task between PID samples.
+                const unsigned long now_ms = (unsigned long)(esp_timer_get_time() / 1000);
+                if (pid_startup_phase && now_ms - pid.lastTime >= pid.sampleTime) {
                     pid_startup_counter++; // Increment counter at the start of each startup phase cycle
                     
                     if (pid_startup_counter >= (PID_STARTUP_HOLD_DURATION + PID_STARTUP_RAMP_DURATION)) {
@@ -876,17 +978,19 @@ void POWER_MANAGEMENT_task(void * pvParameters)
                 }
                 // If not in startup_phase, PID tunings remain as set (either normal or last startup value if just exited)
                 
-                pid_compute(&pid);
+                bool updated = pid_compute(&pid);
                 // Uncomment for debugging PID output directly after compute
                 // ESP_LOGD(TAG, "DEBUG: PID raw output: %.2f%%, Input: %.1f, SetPoint: %.1f", pid_output, pid_input, pid_setPoint);
 
-                power_management->fan_perc = pid_output;
-                if (Thermal_set_fan_percent(&GLOBAL_STATE->DEVICE_CONFIG, pid_output / 100.0) != ESP_OK) {
-                    exit(EXIT_FAILURE);
+                if (updated || !recovering) {
+                    power_management->fan_perc = pid_output;
+                    if (Thermal_set_fan_percent(&GLOBAL_STATE->DEVICE_CONFIG, pid_output / 100.0) != ESP_OK) {
+                        exit(EXIT_FAILURE);
+                    }
+                    ESP_LOGI(TAG, "Temp: %.1f °C, SetPoint: %.1f °C, Output: %.1f%% (P:%.1f I:%.1f D_val:%.1f D_start_val:%.1f)",
+                             pid_input, pid_setPoint, pid_output, pid.dispKp, pid.dispKi, pid.dispKd, pid_d_startup);
                 }
-                ESP_LOGI(TAG, "Temp: %.1f °C, SetPoint: %.1f °C, Output: %.1f%% (P:%.1f I:%.1f D_val:%.1f D_start_val:%.1f)",
-                         pid_input, pid_setPoint, pid_output, pid.dispKp, pid.dispKi, pid.dispKd, pid_d_startup); // Log current effective Kp, Ki, Kd
-            } else {
+            } else if (!holding) {
                 if (GLOBAL_STATE->SYSTEM_MODULE.ap_enabled) {
                     ESP_LOGW(TAG, "AP mode with invalid temperature reading: %.1f °C - Setting fan to 70%%", power_management->chip_temp_avg);
                     power_management->fan_perc = 70;
@@ -915,28 +1019,24 @@ void POWER_MANAGEMENT_task(void * pvParameters)
             }
         }
 
-        uint16_t core_voltage = 0;
         float asic_frequency = 0.0f;
-        load_active_frequency_voltage(GLOBAL_STATE, &asic_frequency, &core_voltage);
+        POWER_MANAGEMENT_get_active_settings(GLOBAL_STATE, &asic_frequency, NULL);
 
-
-        if (!power_management->disabled && core_voltage != last_core_voltage) {
-            ESP_LOGI(TAG, "setting new vcore voltage to %umV", core_voltage);
-            VCORE_set_voltage(GLOBAL_STATE, (double) core_voltage / 1000.0);
-            last_core_voltage = core_voltage;
-        }
-
-        if (!power_management->disabled && asic_frequency != last_asic_frequency) {
-            ESP_LOGI(TAG, "New ASIC frequency requested: %g MHz (current: %g MHz)", asic_frequency, last_asic_frequency);
+        if (GLOBAL_STATE->ASIC_initalized && !power_management->disabled &&
+            asic_frequency != power_management->frequency_value && ASIC_io_allowed()) {
+            ESP_LOGI(TAG, "New ASIC frequency requested: %g MHz (current: %g MHz)", asic_frequency, power_management->frequency_value);
             
-            bool success = ASIC_set_frequency(GLOBAL_STATE, asic_frequency);
+            VCORE_control_lock();
+            bool success = !power_management->disabled && !sys_module->sleep_mode_active &&
+                voltage_tuning_frequency_ready(GLOBAL_STATE, asic_frequency) &&
+                ASIC_set_frequency(GLOBAL_STATE, asic_frequency);
             
             if (success) {
                 power_management->frequency_value = asic_frequency;
                 power_management->expected_hashrate = expected_hashrate(GLOBAL_STATE, asic_frequency);
+                voltage_tuning_frequency_applied();
             }
-            
-            last_asic_frequency = asic_frequency;
+            VCORE_control_unlock();
         }
 
         // Check for changing of overheat mode

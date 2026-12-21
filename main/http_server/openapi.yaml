@@ -250,6 +250,7 @@ components:
         - temp2
         - uptimeSeconds
         - version
+        - webVersion
         - axeOSVersion
         - voltage
         - vrTemp
@@ -262,10 +263,210 @@ components:
         - networkDifficulty
         - blockFound
         - hashrateMonitor
+        - finalTest2Params
       properties:
+        finalTest2Params:
+          type: object
+          description: Persisted FT2 offline-aging configuration and latest result. Time is expressed in seconds.
+          required:
+            - start_mode
+            - time
+            - freq
+            - vol
+            - power_min
+            - power_max
+            - ghs_min
+            - ghs_max
+            - errorPercentage_min
+            - errorPercentage_max
+            - errorPercentage_delay
+            - error_percentage_target_err_count
+            - error_percentage_hashrate_min
+            - power_target_err_count
+            - fan_rpm_min
+            - fan_rpm_max
+            - fan_target_err_count
+            - target_temp
+            - temp_target_err_count
+            - temp_history_enabled
+            - temp_history_interval_s
+            - retry_on_failure
+            - pid_autofanspeed
+            - pid_temptarget
+            - pid_manualFanSpeed
+            - fan_mode
+            - is_finished
+            - is_success
+            - error_code
+            - error_msg
+            - last_power
+            - last_ghs
+            - aging_elapsed
+          properties:
+            judge_mode: {type: string, enum: [external, self], default: external, description: FT2 temperature-rise judgment for the next session.}
+            rise_start_s: {type: integer, minimum: 0, maximum: 3932100, description: Exclusive start of the trimmed-average window in FT2 elapsed seconds.}
+            rise_end_s: {type: integer, minimum: 0, maximum: 3932100, description: Inclusive end of the trimmed-average window in FT2 elapsed seconds.}
+            rise_init_avg_max: {type: number, nullable: true, minimum: 0, maximum: 200, description: Maximum trimmed-average rise in Celsius above the initial local temperature. Null disables the limit.}
+            rise_local_avg_max: {type: number, nullable: true, minimum: 0, maximum: 200, description: Maximum trimmed-average rise in Celsius above the local temperature at each sample. Null disables the limit.}
+            rise_init_peak_max: {type: number, nullable: true, minimum: 0, maximum: 200, description: Maximum whole-session rise in Celsius above the initial local temperature. Null disables the limit.}
+            rise_local_peak_max: {type: number, nullable: true, minimum: 0, maximum: 200, description: Maximum whole-session rise in Celsius above the local temperature at each sample. Null disables the limit.}
+            rise_result:
+              type: object
+              nullable: true
+              description: Persisted self-judgment metrics for the last FT2 session. Null in external mode. Missing or disabled metrics are null.
+              properties:
+                rise_init_avg: {type: number, nullable: true}
+                rise_local_avg: {type: number, nullable: true}
+                rise_init_peak: {type: number, nullable: true}
+                rise_local_peak: {type: number, nullable: true}
+            start_mode:
+              type: string
+              enum: [AUTO, MANUAL]
+            time:
+              type: integer
+              description: Offline-aging duration in seconds.
+            freq: {type: number}
+            vol: {type: integer}
+            vtEvalSec: {type: integer, minimum: 30, maximum: 600, default: 30, description: FT2 evaluation window in seconds. Reports the boot value in FT2 mode and the stored value otherwise.}
+            vtWarmupSec: {type: integer, minimum: 0, maximum: 600, default: 60, description: Fixed warmup in seconds for the first screening point after cold boot ASIC initialization. Aging waits for the full duration. Zero skips the startup wait.}
+            vtTargetTemp: {type: integer, minimum: 60, maximum: 66, default: 60, description: FT2 automatic tuning PID target in Celsius. Reports the boot value while FT2 is active.}
+            vtUseDefaultFanControl: {type: boolean, default: true, description: Use tuning-specific automatic fan control when FT2 voltage tuning is enabled. False uses the shared pid settings. Reports the boot value while FT2 is active.}
+            vtSearchDirection: {type: string, enum: [down, up], default: down, description: Optional initial search direction. Omission preserves the stored value on writes.}
+            vtMinVoltageMv: {type: integer, minimum: 1000, maximum: 1450, default: 1000, description: Independent initial search floor in mV. Must be strictly below vtMaxVoltageMv.}
+            vtMaxVoltageMv: {type: integer, minimum: 1001, maximum: 1450, default: 1200, description: Independent automatic tuning upper limit in mV. The hardware limit also applies.}
+            startup_prepare_s: {type: integer, minimum: 60, maximum: 65535, default: 60, description: Configured FT2 wait in seconds from first successful ASIC initialization to aging start.}
+            startup_cooling_s: {type: integer, minimum: 1, maximum: 600, default: 60, description: Current FT2 startup cooling configuration in seconds; not a historical result snapshot.}
+            startup_cooling_mode: {type: integer, enum: [0, 1], default: 0, description: "0 = time only; 1 = time plus local temperature check at deadline. Optional; omission preserves stored value; frozen at next startup."}
+            startup_cooling_temp_c: {type: number, minimum: 0, maximum: 80, default: 30, description: "Local temperature must be strictly below this Celsius threshold in mode 1; unavailable or equal/higher fails FT with 957 and FT2 with 9957. Optional; independent for FT and FT2."}
+            power_min: {type: number}
+            power_max: {type: number}
+            ghs_min: {type: number}
+            ghs_max: {type: number}
+            errorPercentage_min: {type: number}
+            errorPercentage_max: {type: number}
+            errorPercentage_delay: {type: integer}
+            error_percentage_target_err_count: {type: integer}
+            error_percentage_hashrate_min: {type: number}
+            power_target_err_count: {type: integer}
+            fan_rpm_min:
+              type: integer
+              minimum: 0
+              maximum: 65535
+              default: 0
+            fan_rpm_max:
+              type: integer
+              minimum: 0
+              maximum: 65535
+              default: 65535
+            fan_target_err_count:
+              type: integer
+              minimum: 1
+              maximum: 65535
+              default: 15
+            target_temp: {type: integer}
+            temp_target_err_count: {type: integer}
+            pwr_temp_history_enabled:
+              type: boolean
+              default: false
+              description: Optional FT2 power-chip temperature history switch. Requires temp_history_enabled; omitted fields retain their value. Updates apply to the next session; running history keeps its start-time setting.
+            temp_history_enabled:
+              type: boolean
+              default: false
+              description: Enable aging telemetry history capture for the next FT2 session.
+            temp_history_interval_s:
+              type: integer
+              minimum: 5
+              maximum: 3600
+              default: 5
+              description: Aging telemetry history sampling interval in seconds.
+            retry_on_failure:
+              type: boolean
+              default: true
+              description: >-
+                When start_mode is AUTO, automatically run FT2 again on the
+                next boot after a persisted failed result. A successful result
+                or MANUAL start mode never auto-starts FT2.
+            voltageTuningEnabled:
+              type: boolean
+              description: Current persistent FT2 automatic voltage-tuning switch; independent of normal operation and FT. Factory reset preserves it.
+            pid_autofanspeed:
+              type: boolean
+              default: true
+              description: Saved shared fan mode. FT2 uses this setting when voltage tuning is off or vtUseDefaultFanControl is false.
+            pid_temptarget:
+              type: integer
+              minimum: 35
+              maximum: 66
+              default: 60
+              description: Saved shared PID target in Celsius. FT2 uses vtTargetTemp when automatic voltage tuning and its default fan control are enabled.
+            pid_manualFanSpeed:
+              type: integer
+              minimum: 0
+              maximum: 100
+              default: 100
+              description: Shared Thermal fixed fan PWM percentage used in manual mode.
+            fan_mode:
+              type: string
+              enum: [auto, manual]
+              description: FT2 fan-control mode from the active run or its diagnostics when available.
+            is_finished: {type: integer, enum: [0, 1]}
+            is_success: {type: integer, enum: [0, 1]}
+            error_code:
+              type: integer
+              format: uint32
+              minimum: 0
+              maximum: 4294967295
+              description: >-
+                Persisted FT2 result code. FT2 prefixes the decimal online-aging
+                error code with digit 9, for example 901 becomes 9901 and 1001
+                becomes 91001. The mapped offline codes reuse the corresponding
+                online-aging error semantics and are not defined separately.
+                Aging initialization failures use 9904. Screen, ASIC, configuration,
+                history, and task failures are distinguished by error_msg.
+                Startup cooling fails with 9957.
+            error_msg:
+              type: string
+              description: >-
+                Frozen aging result diagnostics. The common diagnostic segment
+                always includes fan_mode=auto or fan_mode=manual together with
+                actual fan percentage and RPM. Success and failure diagnostics
+                both include vt_screen and vt_set in mV, vt_stage (0 inactive,
+                1 screening, 2 evaluation, 3 monitoring), and vt_en (0 off, 1 on).
+                Unavailable values use the literal unavailable. The final tuning
+                values are captured before shutdown and retained across reboot.
+                The diagnostic string ends with
+                ambi_init=<initial temperature to two decimals or unavailable>.
+            ambi_temp_init:
+              type: number
+              nullable: true
+              description: Initial local temperature of this FT2 run in Celsius; null for legacy/missing/invalid captures. Preserved with the result across reboot and cleared with the result.
+            last_power: {type: number}
+            last_ghs: {type: number}
+            aging_elapsed: {type: integer}
         selfTestParams:
           type: object
           properties:
+            error_msg:
+              type: string
+              description: >-
+                Success and failure diagnostics both include vt_screen and vt_set
+                in mV, vt_stage (0 inactive, 1 screening, 2 evaluation, 3 monitoring),
+                and vt_en (0 off, 1 on). Unavailable values use the literal unavailable.
+                The final tuning values are captured before shutdown and retained
+                across reboot. The string ends with
+                ambi_init=<initial temperature to two decimals or unavailable>.
+            ambi_temp_init:
+              type: number
+              nullable: true
+              description: Initial local temperature of this online FT run in Celsius; null for legacy/missing/invalid captures. Preserved with the result across reboot and cleared with the result.
+            error_code:
+              type: integer
+              format: uint32
+              minimum: 0
+              maximum: 4294967295
+              description: >-
+                Online FT result code. Code 904 indicates an aging initialization
+                failure, with the stage in error_msg. Startup cooling fails with 957.
             power_status:
               $ref: '#/components/schemas/FinalTestPowerStatus'
             power_target_err_count:
@@ -280,6 +481,107 @@ components:
                 15; explicit values below 1 are rejected. Error 901 includes
                 STATUS_WORD and all seven detail registers from the pre-stop
                 snapshot in error_msg, both during aging and at final evaluation.
+            fan_rpm_min:
+              type: integer
+              minimum: 0
+              maximum: 65535
+              default: 0
+              description: Minimum primary-fan RPM accepted by online aging.
+            fan_rpm_max:
+              type: integer
+              minimum: 0
+              maximum: 65535
+              default: 65535
+              description: Maximum primary-fan RPM accepted by online aging.
+            fan_target_err_count:
+              type: integer
+              minimum: 1
+              maximum: 65535
+              default: 15
+              description: >-
+                Consecutive out-of-range primary-fan RPM checks required before
+                aging fails. A valid RPM sample resets the counter. Offline FT2
+                applies its common error-code prefix rule. The error message
+                includes the measured RPM and configured range.
+            target_temp:
+              type: integer
+              minimum: 0
+              maximum: 80
+              default: 60
+              description: >-
+                Aging temperature failure threshold in Celsius. In automatic
+                fan mode, exceeding this threshold while fan output is saturated
+                for temp_target_err_count consecutive checks returns 903. In
+                manual fan mode, exceeding it for the same number of checks
+                returns 956 without requiring 100 percent fan output. Offline
+                FT2 applies its common error-code prefix rule.
+            temp_target_err_count:
+              type: integer
+              minimum: 5
+              maximum: 65535
+              default: 5
+              description: Consecutive temperature-fault checks required before failure.
+            temp_history_enabled:
+              type: boolean
+              default: false
+              description: Enable aging telemetry history capture for the next FT session.
+            temp_history_interval_s:
+              type: integer
+              minimum: 5
+              maximum: 3600
+              default: 5
+              description: Aging telemetry history sampling interval in seconds.
+            wifi_disconnect_timeout:
+              type: integer
+              minimum: 1
+              maximum: 65535
+              default: 60
+              description: >-
+                Online FT Wi-Fi cumulative-offline threshold in seconds. The
+                check starts only after the first successful Wi-Fi connection.
+                Reconnection pauses accumulation but does not clear it; a new
+                FT session clears it. Reaching the threshold returns error 955.
+                Online FT diagnostic summaries include wifi_offline and
+                wifi_retries for both passing and failing results.
+            voltageTuningEnabled:
+              type: boolean
+              description: Current persistent online FT automatic voltage-tuning switch; independent of normal operation and FT2. Factory reset preserves it.
+            vtEvalSec: {type: integer, minimum: 30, maximum: 600, default: 30, description: FT evaluation window in seconds. Reports the boot value in FT mode and the stored value otherwise.}
+            vtWarmupSec: {type: integer, minimum: 0, maximum: 600, default: 60, description: Maximum wait in seconds for the first screening point after cold boot ASIC initialization. Sampling starts early if the ASIC reaches one degree below the effective PID target or one degree below vtTargetTemp in manual mode. Zero skips the startup wait.}
+            vtTargetTemp: {type: integer, minimum: 60, maximum: 66, default: 60, description: FT automatic tuning PID target in Celsius. Reports the boot value while FT is active.}
+            vtUseDefaultFanControl: {type: boolean, default: true, description: Use tuning-specific automatic fan control when FT voltage tuning is enabled. False uses the shared pid settings. Reports the boot value while FT is active.}
+            vtForceScreening: {type: boolean, default: false, description: Start FT voltage tuning with fresh screening on every run when true. Reports the boot value while FT is active.}
+            vtSearchDirection: {type: string, enum: [down, up], default: down, description: Optional initial search direction. Omission preserves the stored value on writes.}
+            vtMinVoltageMv: {type: integer, minimum: 1000, maximum: 1450, default: 1000, description: Independent initial search floor in mV. Must be strictly below vtMaxVoltageMv.}
+            vtMaxVoltageMv: {type: integer, minimum: 1001, maximum: 1450, default: 1200, description: Independent automatic tuning upper limit in mV. The hardware limit also applies.}
+            startup_cooling_s:
+              type: integer
+              minimum: 1
+              maximum: 600
+              default: 60
+              description: Current FT startup cooling configuration in seconds; not a historical result snapshot.
+            startup_cooling_mode: {type: integer, enum: [0, 1], default: 0, description: Current FT cooling mode; not a historical result snapshot.}
+            startup_cooling_temp_c: {type: number, minimum: 0, maximum: 80, default: 30, description: Current FT local temperature threshold in Celsius; checked strictly below at deadline in mode 1.}
+            pid_autofanspeed:
+              type: boolean
+              default: true
+              description: PID automatic fan control stored in the shared Thermal NVS configuration.
+            pid_temptarget:
+              type: integer
+              minimum: 35
+              maximum: 66
+              default: 60
+              description: Saved shared PID target in Celsius. FT uses vtTargetTemp when automatic voltage tuning and its default fan control are enabled. The final-test target_temp sets the failure threshold.
+            pid_manualFanSpeed:
+              type: integer
+              minimum: 0
+              maximum: 100
+              default: 100
+              description: Saved fixed fan PWM percentage used when the resulting fan mode is manual.
+            fan_mode:
+              type: string
+              enum: [auto, manual]
+              description: FT fan-control mode from the active run or its diagnostics when available.
         stratumCoinType:
           $ref: '#/components/schemas/PoolCoinType'
         fallbackStratumCoinType:
@@ -344,6 +646,17 @@ components:
         temptarget:
           type: number
           description: Target Temperature for the PID Controller
+        vtEvalSec: {type: integer, minimum: 120, maximum: 600, default: 120, description: Current normal-operation evaluation sample window in seconds.}
+        vtWarmupSec: {type: integer, minimum: 0, maximum: 600, default: 60, description: Maximum wait in seconds for the first screening point after cold boot ASIC initialization. Sampling starts early if the ASIC reaches one degree below vtTargetTemp. Zero skips the startup wait.}
+        vtTargetTemp: {type: integer, minimum: 60, maximum: 66, default: 60, description: Normal-operation automatic tuning PID target in Celsius.}
+        vtSearchDirection: {type: string, enum: [down, up], default: down, description: Optional initial search direction. Omission preserves the stored value on writes.}
+        vtMinVoltageMv: {type: integer, minimum: 1000, maximum: 65535, default: 1000, description: Independent initial search floor in mV. Must be strictly below vtMaxVoltageMv.}
+        vtMaxVoltageMv: {type: integer, minimum: 1001, maximum: 65535, default: 1200, description: Independent automatic tuning upper limit in mV. The hardware limit also applies.}
+        vtStage:
+          type: integer
+          enum: [0, 1, 2, 3]
+          readOnly: true
+          description: Current active voltage tuning stage, independent of the configured switch. 0=not active, 1=Screening, 2=Evaluation, 3=Monitoring. Cleared for inactive or invalidated sessions. Not a persisted setting.
         responseTime:
           type: number
           description: Pool response time in ms
@@ -415,7 +728,20 @@ components:
           description: Maxmium power draw of the board in watts
         minFanSpeed:
           type: integer
-          description: Minimum fan speed percentage when using auto fan control
+          description: Configured minimum fan speed percentage for automatic fan control. Defaults to 10 on 601a-5 and 602a-5 and 25 on other boards when no value is saved. Factory reset preserves the setting.
+        voltageTuningEnabled:
+          type: boolean
+          description: Current normal-operation automatic voltage-tuning setting; independent of selfTestParams and finalTest2Params.
+        voltageTuningForcesAutoFan:
+          type: boolean
+          readOnly: true
+          description: True when normal-operation voltage tuning forces automatic fan control. FT and FT2 also honor their own vtUseDefaultFanControl setting when available. Older firmware may omit this field.
+        factorySerialEnabled:
+          type: boolean
+          description: Effective factory USB command enable. False after PT, FT and FT2 have all finished successfully, regardless of the saved enable setting.
+        factorySerialRunning:
+          type: boolean
+          description: Whether the factory USB receiver and driver are allocated. May briefly remain true while the current command finishes during shutdown.
         nominalVoltage:
           type: integer
           description: Nominal board voltage
@@ -497,15 +823,67 @@ components:
         temp2:
           type: number
           description: Average chip temperature from second sensor
+        ambi_temp_init:
+          type: number
+          nullable: true
+          readOnly: true
+          description: >-
+            Initial local sensor temperature in Celsius. Normal operation takes one
+            reading before ASIC power-up. Online and offline aging collect up to
+            12 valid readings at the end of their configured cooldown and average
+            after removing the highest and lowest readings. The optional cooling
+            threshold uses this average. Online aging waits for a network
+            connection before collecting readings. Offline aging can collect
+            without networking. ASIC power is off and fans run at full speed
+            during aging cooldown.
+            null until captured, on read failure or unsupported hardware.
+        startup_status:
+          type: string
+          readOnly: true
+          enum: [none, cooling, voltage_screening, starting]
+          description: >-
+            Active startup UI stage; none does not imply mining is ready. During
+            normal or online-aging network wait, none preserves the connection or
+            aging network-wait page. starting covers ASIC initialization, frequency ramp and
+            pending memory selection; voltage_screening requires an actual initial-search
+            point. A direct memory hit skips voltage_screening; completion hides both.
+            PT is excluded; offline aging does not require a network connection.
+        startup_frequency_mhz:
+          type: number
+          nullable: true
+          readOnly: true
+          description: Target frequency in MHz during starting or voltage_screening; null otherwise.
+        startup_voltage_mv:
+          type: integer
+          nullable: true
+          readOnly: true
+          description: >-
+            Target set voltage in mV: configured ceiling during starting, current
+            search/confirmation point during voltage_screening. Not measured voltage; null otherwise.
+        startup_asic_temp_c:
+          type: number
+          nullable: true
+          readOnly: true
+          description: Cached ASIC temperature in Celsius during starting or voltage_screening; null when unavailable or outside these stages. Does not trigger sensor reads.
+        ambi_temp:
+          type: number
+          nullable: true
+          description: >-
+            Board ambient temperature reference in Celsius from the EMC2101 or
+            CTF2301B local die sensor. Affected by board heating and airflow;
+            null before sampling, on read failure, or when unsupported.
         uptimeSeconds:
           type: number
           description: System uptime in seconds
         version:
           type: string
           description: Firmware version
+        webVersion:
+          type: string
+          description: Actual AxeOS version read from the WWW partition, or unknown if unavailable
         axeOSVersion:
           type: string
-          description: AxeOS version
+          description: Legacy alias of webVersion; always the same value, including unknown
         voltage:
           type: number
           description: Input voltage
@@ -584,12 +962,19 @@ components:
           description: Number of ASICs detected
         defaultFrequency:
           type: number
-          description: Default frequency for the ASIC model in MHz
+          description: >-
+            Default frequency label for the ASIC model in MHz. Hardware 602a-5
+            labels 1000 MHz as the web default. This metadata does not overwrite
+            the saved operating frequency.
           examples:
             - 450
         frequencyOptions:
           type: array
-          description: Available frequency options for the ASIC model in MHz
+          description: >-
+            Suggested web dropdown frequencies in MHz. Hardware revision 5 of
+            base board 601a (reported as 602a-5) offers 15 options from 400 to
+            1125 MHz. These options do not restrict custom
+            frequency settings through overclock mode or configuration APIs.
           items:
             type: number
           examples:
@@ -601,11 +986,27 @@ components:
             - 1100
         voltageOptions:
           type: array
-          description: Available voltage options for the ASIC model in millivolts
+          description: >-
+            Available voltage options for the ASIC model in millivolts.
+            Hardware 602a-5 offers 15 options, including 1000, 1150, 1200, 1250,
+            and 1300 through 1400 in 10 mV steps. The Web settings use this list
+            for fixed core voltage and as the basis for tuning search bounds.
           items:
             type: number
           examples:
             - [1100, 1150, 1200, 1250, 1300]
+        voltageTuningLimits:
+          type: object
+          readOnly: true
+          description: Allowed normal-operation tuning search voltages in millivolts. Present on boards that support automatic voltage tuning.
+          required: [minMv, maxMv]
+          properties:
+            minMv:
+              type: integer
+              minimum: 1
+            maxMv:
+              type: integer
+              maximum: 65535
 
     SystemStatistics:
       type: object
@@ -715,9 +1116,10 @@ components:
           examples:
             - 850
         frequency:
-          type: integer
-          description: ASIC frequency in MHz
+          type: number
+          description: ASIC frequency in MHz; independent of the web dropdown options
           minimum: 1
+          maximum: 65535
           examples:
             - 450
         rotation:
@@ -738,6 +1140,14 @@ components:
           enum: [0,1]
           examples:
             - 0
+        voltageTuningEnabled:
+          type: boolean
+          default: true
+          description: Persist automatic voltage tuning enable for normal operation only; FT and FT2 have independent switches. When disabled, the resident task follows configured voltage without searching or using tuning memory. Factory reset preserves the saved switch.
+        factorySerialEnabled:
+          type: boolean
+          default: true
+          description: Persist factory USB command enable through the existing asynchronous NVS worker. Takes effect without reboot. Enabling is rejected once PT, FT and FT2 have all finished successfully; system console logs remain available when the factory USB driver is stopped.
         invertscreen:
           type: integer
           description: Whether to invert screen colors (0=normal, 1=inverted)
@@ -757,6 +1167,11 @@ components:
           maximum: 100
           examples:
             - 80
+        minFanSpeed:
+          type: integer
+          minimum: 0
+          maximum: 99
+          description: Minimum fan setting for automatic fan control. Defaults to 10 on 601a-5 and 602a-5 and 25 on other boards. On 601a-5 and 602a-5, changes apply without restarting.
         temptarget:
           type: integer
           description: Manual Temperature Target in °C when autofanspeed is enabled
@@ -764,6 +1179,12 @@ components:
           maximum: 100
           examples:
             - 66
+        vtEvalSec: {type: integer, minimum: 120, maximum: 600, default: 120, description: Optional normal-operation evaluation sample window in seconds. Omission preserves the stored value. Applies when evaluation next starts.}
+        vtWarmupSec: {type: integer, minimum: 0, maximum: 600, default: 60, description: Maximum wait in seconds for the first screening point after cold boot ASIC initialization. Sampling starts early if the ASIC reaches one degree below vtTargetTemp. Zero skips the startup wait.}
+        vtTargetTemp: {type: integer, minimum: 60, maximum: 66, default: 60, description: Normal-operation automatic tuning PID target in Celsius. Omission preserves the stored value.}
+        vtSearchDirection: {type: string, enum: [down, up], default: down, description: Optional initial search direction. Omission preserves the stored value on writes.}
+        vtMinVoltageMv: {type: integer, minimum: 1000, maximum: 65535, default: 1000, description: Independent initial search floor in mV. Must be strictly below vtMaxVoltageMv.}
+        vtMaxVoltageMv: {type: integer, minimum: 1001, maximum: 65535, default: 1200, description: Independent automatic tuning upper limit in mV. The hardware limit also applies.}
         displayTimeout:
           type: integer
           description: Set display timeout time in minutes (-1=display on, 0=display off)
@@ -832,6 +1253,116 @@ paths:
         '500':
           description: Internal server error
 
+  /api/system/voltage-tuning:
+    get:
+      summary: List saved initial voltage points
+      description: >-
+        Returns up to 32 persisted screening points sorted by frequency.
+        Baseline is the saved screening reference, not the selected point's measured
+        hashrate. Reading does not write Flash or change a live tuning session.
+        Legacy single-point memory is included when no new table exists.
+      operationId: getVoltageTuningMemory
+      tags: [system]
+      responses:
+        '200':
+          description: Saved points, or an empty array when no points have been saved
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [capacity, points]
+                properties:
+                  capacity:
+                    type: integer
+                    const: 32
+                  points:
+                    type: array
+                    maxItems: 32
+                    items:
+                      type: object
+                      required: [frequency_mhz, voltage_mv, ceiling_mv, baseline_ghs]
+                      properties:
+                        frequency_mhz:
+                          type: number
+                          description: Saved frequency in MHz
+                        voltage_mv:
+                          type: integer
+                          description: Initial screening voltage in mV
+                        ceiling_mv:
+                          type: integer
+                          description: Voltage used to measure the saved reference hashrate, in mV
+                        floor_mv:
+                          type: integer
+                          description: Saved screening floor in mV. Legacy records report 1000 mV.
+                        baseline_ghs:
+                          type: number
+                          description: Saved screening reference hashrate in GH/s
+        '401':
+          description: Client not in the allowed network range
+        '500':
+          description: Memory could not be read or response could not be allocated
+    post:
+      summary: Delete one or clear all saved initial voltage points
+      description: >-
+        Only changes persisted memory. Current voltage, frequency, tuning session,
+        configuration and aging results are unchanged; no reboot is needed.
+        A running screening session can save a new point after deletion or clear.
+        Unrecognized fields are ignored. Duplicate action or frequency fields,
+        unknown actions and invalid frequencies are rejected. A missing saved
+        point returns 404.
+      operationId: updateVoltageTuningMemory
+      tags: [system]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [action]
+                  not:
+                    required: [frequency_mhz]
+                  properties:
+                    action:
+                      type: string
+                      const: clear
+                - type: object
+                  required: [action, frequency_mhz]
+                  properties:
+                    action:
+                      type: string
+                      const: delete
+                    frequency_mhz:
+                      type: number
+                      minimum: 0.01
+                      maximum: 65535
+                      multipleOf: 0.01
+      responses:
+        '200':
+          description: Persistent change committed successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success]
+                properties:
+                  success:
+                    type: boolean
+                    const: true
+        '400':
+          description: Invalid JSON, action, frequency or body size (maximum 192 bytes)
+        '401':
+          description: Client not in the allowed network range
+        '404':
+          description: Frequency is not present in saved memory
+        '500':
+          description: Memory update failed
+    options:
+      summary: CORS preflight for saved voltage point management
+      responses:
+        '200':
+          description: Preflight accepted using the standard Web CORS policy
+
   /api/system/binding:
     get:
       summary: Get binding status
@@ -899,6 +1430,414 @@ paths:
         '500':
           description: Internal server error
 
+  /api/v1/start_final_test:
+    post:
+      summary: Configure and start online aging
+      description: >-
+        Saves online FT configuration and reboots after replying successfully.
+        voltageTuningEnabled is an optional persistent FT-only boolean; omission
+        preserves the FT value. It never changes normal-operation or FT2 switches.
+        Missing aging switches inherit the previous shared setting once on upgrade;
+        a new device defaults to enabled. Factory reset preserves FT and FT2 switches.
+        Additional existing aging, PID and pool parameters remain supported.
+        An enabled tuning switch uses the board defaults for automatic fan control.
+        Submitted PID fields are still saved as the shared fan settings for use with tuning disabled.
+        Unrecognized request fields are ignored.
+      operationId: startFinalTest
+      tags: [factory]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [time, power_min, power_max, ghs_min, ghs_max, errorPercentage_min, errorPercentage_max]
+              properties:
+                time: {type: integer, minimum: 1, maximum: 65535, description: Aging duration in minutes}
+                freq: {type: integer, minimum: 1, maximum: 65535}
+                vol: {type: integer, minimum: 1, maximum: 1450, description: Fixed voltage in mV for operation with automatic tuning off.}
+                power_min: {type: number, minimum: 5}
+                power_max: {type: number, description: Must exceed power_min}
+                ghs_min: {type: number, minimum: 1}
+                ghs_max: {type: number, description: Must exceed ghs_min}
+                errorPercentage_min: {type: number, minimum: 0}
+                errorPercentage_max: {type: number, maximum: 1000}
+                startup_cooling_s: {type: integer, minimum: 1, maximum: 600, default: 60, description: Optional FT startup cooling duration in seconds; omission preserves stored value.}
+                startup_cooling_mode: {type: integer, enum: [0, 1], default: 0, description: Optional FT cooling mode; 0 time only and 1 time plus temperature check at deadline.}
+                startup_cooling_temp_c: {type: number, minimum: 0, maximum: 80, default: 30, description: Optional local temperature threshold in Celsius; mode 1 requires strictly below or fails with 957.}
+                voltageTuningEnabled:
+                  type: boolean
+                  description: Persistent online FT tuning switch; omitted fields keep their stored value.
+                pid_autofanspeed: {type: boolean, description: Saved shared fan mode used when voltage tuning is off or vtUseDefaultFanControl is false.}
+                pid_temptarget: {type: integer, minimum: 35, maximum: 66, description: Saved shared PID target in Celsius used in the configured automatic fan mode.}
+                pid_manualFanSpeed: {type: integer, minimum: 0, maximum: 100, description: Saved fixed fan PWM percentage used in the configured manual fan mode.}
+                target_temp: {type: integer, minimum: 0, maximum: 80, description: Separate aging temperature failure threshold in Celsius.}
+                vtWarmupSec: {type: integer, minimum: 0, maximum: 600, default: 60, description: Maximum wait in seconds for the first screening point after cold boot ASIC initialization. Sampling starts early if the ASIC reaches one degree below the effective PID target or one degree below vtTargetTemp in manual mode. Zero skips the startup wait.}
+                vtTargetTemp: {type: integer, minimum: 60, maximum: 66, default: 60, description: FT automatic tuning PID target in Celsius. Omission preserves the stored value.}
+                vtUseDefaultFanControl: {type: boolean, default: true, description: FT uses tuning-specific automatic fan control when voltage tuning is on. False uses the shared pid settings. Omission preserves the stored value.}
+                vtForceScreening: {type: boolean, default: false, description: Run fresh initial screening whenever this FT configuration starts with voltage tuning enabled. Omission preserves the stored value.}
+                vtSearchDirection: {type: string, enum: [down, up], default: down}
+                vtMinVoltageMv: {type: integer, minimum: 1000, maximum: 1450, default: 1000, description: Independent initial search floor in mV. Must be strictly below vtMaxVoltageMv.}
+                vtMaxVoltageMv: {type: integer, minimum: 1001, maximum: 1450, default: 1200, description: Independent automatic tuning upper limit in mV. The hardware limit also applies.}
+                vtEvalSec: {type: integer, minimum: 30, maximum: 600, description: Optional FT evaluation window in seconds. Saved before reboot. Omission preserves the stored value.}
+      responses:
+        '200':
+          description: Command result; invalid parameters return code -2 without changing configuration or rebooting.
+        '401':
+          description: Unauthorized - Client not in allowed network range
+
+  /api/v1/config_final_test:
+    post:
+      summary: Update final-test parameters
+      description: |
+        Partially updates the persisted final-test configuration. Each supplied
+        key is usually validated independently. The frequency, fixed voltage, tuning
+        switch, search direction, bounds and warmup duration are validated and saved together before
+        the response. These fields and vtEvalSec take effect after a reboot into
+        online aging. A changed frequency or search bound invalidates the saved
+        point for the resulting frequency before the next FT startup with tuning
+        enabled. Other live settings follow their existing apply rules. When the
+        FT2 monitoring network is active this endpoint remains reachable, but
+        it still configures FT rather than the running FT2 session.
+        Unrecognized fields are listed under skipped with reason unknown_field.
+        A request containing only unrecognized fields succeeds with no writes.
+
+        Updating parameters does not clear the running session's power, fan,
+        error-percentage or temperature consecutive-fault counters, even when
+        the same value is submitted repeatedly. Existing counts continue into
+        the next aging check under the updated thresholds. The normal aging
+        judge may still clear a count on its next check if the fault condition
+        is no longer true. Parameter updates do not restart the aging timer.
+        Updating wifi_disconnect_timeout does not clear the accumulated Wi-Fi
+        offline time for the running FT session.
+
+        clear=true clears the persisted FT result and shared voltage-tuning
+        memory, leaving PT and FT2 results intact. It invalidates the current
+        tuning session so that an old candidate cannot be saved afterward.
+        clear=false has no effect. This does not change is_auto_clear behavior.
+      operationId: configFinalTest
+      tags:
+        - factory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                vtEvalSec: {type: integer, minimum: 30, maximum: 600, default: 30, description: Optional FT evaluation window in seconds. Omission preserves the stored value. Applies after reboot.}
+                vtWarmupSec: {type: integer, minimum: 0, maximum: 600, default: 60, description: Maximum wait in seconds for the first screening point after cold boot ASIC initialization. Sampling starts early if the ASIC reaches one degree below the effective PID target or one degree below vtTargetTemp in manual mode. Zero skips the startup wait.}
+                vtTargetTemp: {type: integer, minimum: 60, maximum: 66, default: 60, description: FT automatic tuning PID target in Celsius. Applies on the next boot.}
+                vtUseDefaultFanControl: {type: boolean, default: true, description: FT uses tuning-specific automatic fan control when voltage tuning is on. False uses the shared pid settings. Omission preserves the stored value. Applies on the next boot.}
+                vtForceScreening: {type: boolean, default: false, description: Run fresh initial screening on every FT started with voltage tuning enabled. Omission preserves the stored value. Applies on the next boot.}
+                vtSearchDirection: {type: string, enum: [down, up], default: down, description: Optional initial search direction. Omission preserves the stored value on writes.}
+                vtMinVoltageMv: {type: integer, minimum: 1000, maximum: 1450, default: 1000, description: Independent initial search floor in mV. Must be strictly below vtMaxVoltageMv.}
+                vtMaxVoltageMv: {type: integer, minimum: 1001, maximum: 1450, default: 1200, description: Independent automatic tuning upper limit in mV. The hardware limit also applies.}
+                startup_cooling_s: {type: integer, minimum: 1, maximum: 600, default: 60, description: Optional fixed startup cooling seconds for the next FT boot; omission preserves the stored value.}
+                startup_cooling_mode: {type: integer, enum: [0, 1], default: 0, description: "0 = time only; 1 = time plus local temperature check at deadline. Optional; omission preserves stored value; frozen at next startup."}
+                startup_cooling_temp_c: {type: number, minimum: 0, maximum: 80, default: 30, description: "Local temperature must be strictly below this Celsius threshold in mode 1; unavailable or equal/higher fails FT with 957 and FT2 with 9957. Optional; independent for FT and FT2."}
+                time: { type: integer, minimum: 1, maximum: 65535, description: Aging duration in minutes }
+                freq: { type: number, minimum: 1, maximum: 65535, description: ASIC frequency in MHz; not restricted to web dropdown options }
+                vol: { type: integer, minimum: 1, maximum: 1450, description: ASIC voltage in mV }
+                power_min: { type: number, minimum: 5, maximum: 1000, description: Minimum power in W }
+                power_max: { type: number, minimum: 0, maximum: 1000, description: Maximum power in W; must exceed power_min }
+                power_target_err_count: { type: integer, minimum: 1, maximum: 65535 }
+                fan_rpm_min: { type: integer, minimum: 0, maximum: 65535 }
+                fan_rpm_max: { type: integer, minimum: 0, maximum: 65535, description: Must be at least fan_rpm_min }
+                fan_target_err_count: { type: integer, minimum: 1, maximum: 65535 }
+                ghs_min: { type: number, minimum: 1, maximum: 100000, description: Minimum hashrate in GH/s }
+                ghs_max: { type: number, minimum: 0, maximum: 100000, description: Must exceed ghs_min }
+                errorPercentage_min: { type: number, minimum: 0, maximum: 1000 }
+                errorPercentage_max: { type: number, minimum: 0, maximum: 1000, description: Must be at least errorPercentage_min }
+                errorPercentage_delay: { type: integer, minimum: 60, maximum: 65535, description: Seconds before error-rate checks }
+                error_percentage_target_err_count: { type: integer, minimum: 1, maximum: 65535 }
+                error_percentage_hashrate_min: { type: number, minimum: 0, maximum: 100000, description: Average hashrate gate in GH/s }
+                pool_detect_timeout: { type: integer, minimum: 1, maximum: 65535, default: 60, description: Pool connection and first-job timeout in seconds }
+                target_temp: { type: integer, minimum: 0, maximum: 80, description: Temperature threshold in Celsius; auto mode returns 903 after saturated-fan consecutive violations, while manual mode returns 956 without requiring 100 percent fan output }
+                temp_target_err_count: { type: integer, minimum: 5, maximum: 65535 }
+                wifi_disconnect_timeout: { type: integer, minimum: 1, maximum: 65535, default: 60, description: Cumulative Wi-Fi offline threshold in seconds after the first successful FT connection }
+                voltageTuningEnabled:
+                  type: boolean
+                  description: Persistent online FT automatic voltage-tuning switch, independent of normal operation and FT2. False uses configured FT voltage; omission preserves the FT value. Factory reset preserves it.
+                pid_autofanspeed: { type: boolean, default: true, description: Saved shared fan mode used when voltage tuning is off or vtUseDefaultFanControl is false }
+                pid_temptarget: { type: integer, minimum: 35, maximum: 66, default: 60, description: Saved shared PID target in Celsius used in the configured automatic fan mode }
+                pid_manualFanSpeed: { type: integer, minimum: 0, maximum: 100, default: 100, description: Saved fixed fan PWM percentage used in the configured manual fan mode }
+                temp_history_enabled: { type: boolean, default: false, description: Enable temperature history for the next FT session; rejected while a session is active }
+                temp_history_interval_s: { type: integer, minimum: 5, maximum: 3600, default: 5, description: Aging telemetry history sampling interval in seconds; rejected while a session is active }
+                clear: { type: boolean, description: Clear the persisted FT result and shared voltage-tuning memory when true }
+      responses:
+        '200':
+          description: >-
+            SUCCESS when at least one key is accepted into the asynchronous NVS
+            write queue; param.applied lists accepted keys and param.skipped maps
+            rejected keys to reasons. Parameter updates do not wait for flash
+            commit; explicit clear waits for the tuning-memory and FT-result writes.
+            FAILED when no key is accepted; the failure response omits param.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tick: { type: integer }
+                  cmd: { type: string }
+                  result: { type: string, enum: [SUCCESS, FAILED] }
+                  code: { type: integer }
+                  param:
+                    type: object
+                    properties:
+                      applied:
+                        type: array
+                        items: { type: string }
+                      skipped:
+                        type: object
+                        additionalProperties: { type: string }
+        '401':
+          description: Unauthorized - Client not in allowed network range
+
+  /api/v1/config_final_test2:
+    post:
+      summary: Update offline final-test parameters
+      description: |
+        Partially updates the persisted FT2 offline-aging configuration. Each
+        supplied key is validated independently and accepted values are queued
+        through the asynchronous NVS writer. The frequency, fixed voltage, tuning
+        switch, search direction, bounds and warmup duration are validated and saved as a group before
+        the response. This endpoint has the same field
+        ranges and persistence behavior as serial /factory/config_ft2_set.
+
+        The frequency, fixed voltage, tuning switch, search direction, bounds, warmup duration and
+        vtEvalSec take effect after a reboot into offline aging. A changed frequency
+        or search bound invalidates the saved point for the resulting frequency
+        before the next FT2 startup with tuning enabled.
+        Settings outside the tuning group take effect the next time FT2 starts.
+        FT2 settings do not change normal operation or FT.
+        Unrecognized fields are listed under skipped with reason unknown_field.
+        A request containing only unrecognized fields succeeds with no writes.
+        Parameter changes do not restart the aging timer or clear fault counters.
+        FT2 self judgment requires at least one non-null rise limit. Average
+        limits require 0 <= rise_start_s < rise_end_s <= time * 60. Mode, window,
+        limits, duration and sampling interval are validated together. Average
+        windows must contain at least one nominal point. For interval I, point
+        numbers start at 1 and the average uses floor(rise_start_s/I)+1 through
+        floor(rise_end_s/I), inclusive. FT2 self judgment completes after the
+        planned number of samples even if history output is disabled.
+        An enabled metric above its limit fails with 9958. An enabled metric
+        without valid samples fails with 9959.
+        Changing start_mode does not
+        start, stop, or switch the current session. clear=true waits for shared voltage-tuning memory and the
+        persisted FT2 result to be cleared on the NVS worker, leaving PT and FT
+        results intact. It invalidates the current tuning session so that an
+        old candidate cannot be saved afterward. clear=false is valid but has
+        no effect.
+      operationId: configFinalTest2
+      tags:
+        - factory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              properties:
+                start_mode: { type: string, enum: [AUTO, MANUAL], description: Startup mode used on the next boot }
+                vtEvalSec: {type: integer, minimum: 30, maximum: 600, default: 30, description: Optional FT2 evaluation window in seconds. Omission preserves the stored value. Applies after reboot.}
+                vtWarmupSec: {type: integer, minimum: 0, maximum: 600, default: 60, description: Fixed warmup in seconds for the first screening point after cold boot ASIC initialization. Aging waits for the full duration. Zero skips the startup wait.}
+                vtTargetTemp: {type: integer, minimum: 60, maximum: 66, default: 60, description: FT2 automatic tuning PID target in Celsius. Applies on the next boot.}
+                vtUseDefaultFanControl: {type: boolean, default: true, description: FT2 uses tuning-specific automatic fan control when voltage tuning is on. False uses the shared pid settings. Omission preserves the stored value. Applies on the next boot.}
+                vtSearchDirection: {type: string, enum: [down, up], default: down, description: Optional initial search direction. Omission preserves the stored value on writes.}
+                vtMinVoltageMv: {type: integer, minimum: 1000, maximum: 1450, default: 1000, description: Independent initial search floor in mV. Must be strictly below vtMaxVoltageMv.}
+                vtMaxVoltageMv: {type: integer, minimum: 1001, maximum: 1450, default: 1200, description: Independent automatic tuning upper limit in mV. The hardware limit also applies.}
+                startup_prepare_s: {type: integer, minimum: 60, maximum: 65535, default: 60, description: Optional wait after first successful ASIC initialization in the next FT2 session. Omission preserves the stored value.}
+                startup_cooling_s: { type: integer, minimum: 1, maximum: 600, default: 60, description: Optional fixed startup cooling duration in seconds for the next FT2 boot; omission preserves the stored value; independent of normal operation and FT }
+                startup_cooling_mode: {type: integer, enum: [0, 1], default: 0, description: "0 = time only; 1 = time plus local temperature check at deadline. Optional; omission preserves stored value; frozen at next startup."}
+                startup_cooling_temp_c: {type: number, minimum: 0, maximum: 80, default: 30, description: "Local temperature must be strictly below this Celsius threshold in mode 1; unavailable or equal/higher fails FT with 957 and FT2 with 9957. Optional; independent for FT and FT2."}
+                time: { type: integer, minimum: 1, maximum: 65535, description: Aging duration in minutes }
+                judge_mode: {type: string, enum: [external, self], default: external, description: FT2 temperature-rise judgment for the next session.}
+                rise_start_s: {type: integer, minimum: 0, maximum: 3932100, description: Exclusive start of the trimmed-average window in FT2 elapsed seconds.}
+                rise_end_s: {type: integer, minimum: 0, maximum: 3932100, description: Inclusive end of the trimmed-average window in FT2 elapsed seconds.}
+                rise_init_avg_max: {type: number, nullable: true, minimum: 0, maximum: 200, description: Maximum trimmed-average rise in Celsius above the initial local temperature. Null disables the limit.}
+                rise_local_avg_max: {type: number, nullable: true, minimum: 0, maximum: 200, description: Maximum trimmed-average rise in Celsius above the local temperature at each sample. Null disables the limit.}
+                rise_init_peak_max: {type: number, nullable: true, minimum: 0, maximum: 200, description: Maximum whole-session rise in Celsius above the initial local temperature. Null disables the limit.}
+                rise_local_peak_max: {type: number, nullable: true, minimum: 0, maximum: 200, description: Maximum whole-session rise in Celsius above the local temperature at each sample. Null disables the limit.}
+                freq: { type: number, minimum: 1, maximum: 65535, description: ASIC frequency in MHz; not restricted to web dropdown options }
+                vol: { type: integer, minimum: 1, maximum: 1450, description: ASIC voltage in mV }
+                power_min: { type: number, minimum: 0, maximum: 1000, description: Minimum power in W }
+                power_max: { type: number, minimum: 0, maximum: 1000, description: Maximum power in W; must exceed power_min }
+                power_target_err_count: { type: integer, minimum: 1, maximum: 65535 }
+                fan_rpm_min: { type: integer, minimum: 0, maximum: 65535 }
+                fan_rpm_max: { type: integer, minimum: 0, maximum: 65535, description: Must be at least fan_rpm_min }
+                fan_target_err_count: { type: integer, minimum: 1, maximum: 65535 }
+                ghs_min: { type: number, minimum: 0, maximum: 100000, description: Minimum hashrate in GH/s }
+                ghs_max: { type: number, minimum: 0, maximum: 100000, description: Must exceed ghs_min }
+                errorPercentage_min: { type: number, minimum: 0, maximum: 1000 }
+                errorPercentage_max: { type: number, minimum: 0, maximum: 1000, description: Must be at least errorPercentage_min }
+                errorPercentage_delay: { type: integer, minimum: 60, maximum: 65535, description: Seconds before error-rate checks }
+                error_percentage_target_err_count: { type: integer, minimum: 1, maximum: 65535 }
+                error_percentage_hashrate_min: { type: number, minimum: 0, maximum: 100000, description: Average hashrate gate in GH/s }
+                target_temp: { type: integer, minimum: 0, maximum: 80, description: Temperature failure threshold in Celsius }
+                temp_target_err_count: { type: integer, minimum: 5, maximum: 65535 }
+                voltageTuningEnabled:
+                  type: boolean
+                  description: Persistent offline FT2 automatic voltage-tuning switch, independent of normal operation and FT. False uses configured FT2 voltage; omission preserves the FT2 value. Factory reset preserves it.
+                pid_autofanspeed: { type: boolean, description: Saved shared fan mode used when voltage tuning is off or vtUseDefaultFanControl is false }
+                pid_temptarget: { type: integer, minimum: 35, maximum: 66, description: Saved shared PID target in Celsius used in the configured automatic fan mode }
+                pid_manualFanSpeed: { type: integer, minimum: 0, maximum: 100, description: Saved fixed fan PWM percentage used in the configured manual fan mode }
+                temp_history_enabled: { type: boolean, default: false, description: Enable temperature history for the next FT2 session; rejected while a session is active }
+                pwr_temp_history_enabled: { type: boolean, default: false, description: Optional FT2 power-chip temperature history; requires temp_history_enabled; omitted values remain unchanged; may be saved while FT2 is active for the next session; running history keeps its start-time setting }
+                temp_history_interval_s: { type: integer, minimum: 5, maximum: 3600, default: 5, description: Aging telemetry history sampling interval in seconds; rejected while a session is active }
+                retry_on_failure: { type: boolean, default: true, description: In AUTO mode, retry FT2 on the next boot after a persisted failed result }
+                clear: { type: boolean, description: Clear the persisted FT2 result and shared voltage-tuning memory when true }
+      responses:
+        '200':
+          description: >-
+            SUCCESS when at least one field is queued; param.applied lists the
+            accepted fields and param.skipped maps rejected fields to reasons.
+            FAILED with code -2 when no field is applied.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tick: { type: integer }
+                  cmd: { type: string, example: /api/v1/config_final_test2 }
+                  result: { type: string, enum: [SUCCESS, FAILED] }
+                  code: { type: integer }
+                  param:
+                    type: object
+                    properties:
+                      applied:
+                        type: array
+                        items: { type: string }
+                      skipped:
+                        type: object
+                        additionalProperties: { type: string }
+        '401':
+          description: Unauthorized - Client not in allowed network range
+
+  /api/v1/temperature_history:
+    get:
+      summary: Read aging telemetry history
+      description: >-
+        Returns paginated FT or FT2 history for ASIC temperature, fan RPM,
+        measured ASIC core voltage, and current. During the current session the
+        source is PSRAM; after reboot the latest committed NVS snapshot is used.
+        Parallel arrays share the same sample index. At most 1275 earliest
+        samples are retained; recording stops when capacity is full. NVS is
+        checkpointed every 30 seconds and when the test finishes.
+      operationId: getTemperatureHistory
+      tags:
+        - factory
+      parameters:
+        - in: query
+          name: offset
+          required: false
+          schema: { type: integer, minimum: 0, default: 0 }
+          description: Zero-based offset within the retained chronological samples.
+        - in: query
+          name: limit
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 256, default: 128 }
+          description: Maximum number of samples returned by this page.
+      responses:
+        '200':
+          description: Factory command wrapper containing history metadata and samples.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tick, cmd, result, code, param]
+                properties:
+                  tick: { type: integer }
+                  cmd: { type: string, example: /api/v1/temperature_history }
+                  result: { type: string, enum: [SUCCESS, FAILED] }
+                  code: { type: integer }
+                  param:
+                    type: object
+                    required: [available, storage, mode, running, complete, capacity_limited, wrapped, fault, interval_s, requested_samples, capacity_samples, total_samples, stored_samples, first_sequence, first_elapsed_s, last_elapsed_s, offset, count, temp_x100, ambi_temp_x100, fan_rpm, core_voltage_actual_mv, current_ma]
+                    properties:
+                      available: { type: boolean }
+                      storage: { type: string, enum: [none, psram, nvs] }
+                      mode: { type: string, enum: [NONE, FT, FT2] }
+                      running: { type: boolean }
+                      complete: { type: boolean }
+                      capacity_limited: { type: boolean }
+                      wrapped: { type: boolean }
+                      fault:
+                        type: string
+                        enum: ['', 'temp_history_init=failed', 'temp_history_persist=failed', 'temp_history_corrupt']
+                      interval_s: { type: integer }
+                      requested_samples: { type: integer }
+                      capacity_samples: { type: integer, maximum: 1275 }
+                      total_samples: { type: integer }
+                      stored_samples: { type: integer }
+                      first_sequence: { type: integer }
+                      first_elapsed_s: { type: integer }
+                      last_elapsed_s: { type: integer }
+                      offset: { type: integer }
+                      count: { type: integer, maximum: 256 }
+                      temp_x100:
+                        type: array
+                        items: { type: integer, minimum: -32768, maximum: 32767 }
+                      pwr_temp_x100:
+                        type: array
+                        description: Optional FT2 power-chip temperature in Celsius times 100; present only when enabled for this recorded session. Invalid readings are -32768; V2/V3 records omit this column.
+                        items: { type: integer, minimum: -32768, maximum: 32767 }
+                      ambi_temp_x100:
+                        type: array
+                        description: >-
+                          Local ambient temperature reference in Celsius multiplied
+                          by 100, aligned with temp_x100 samples. -32768 means
+                          unavailable, out of range, or absent in a legacy record.
+                        items: { type: integer, minimum: -32768, maximum: 32767 }
+                      fan_rpm:
+                        type: array
+                        items: { type: integer, minimum: 0, maximum: 4294967295 }
+                      core_voltage_actual_mv:
+                        type: array
+                        items: { type: integer, minimum: 0, maximum: 4294967295 }
+                      current_ma:
+                        type: array
+                        description: Signed current in milliamperes. -32768 indicates an invalid reading. V5 history supports readings above 32767 mA.
+                        items: { type: integer, minimum: -2147483648, maximum: 2147483647 }
+        '401':
+          description: Unauthorized - Client not in allowed network range
+
+  /api/v1/confirm_final_test:
+    post:
+      summary: Confirm a successful online aging test
+      description: >-
+        Saves supplied normal-operation settings before confirming the FT result.
+        Omitted fields keep their saved values. Frequency and fixed voltage must be
+        supplied together when either is present. Search bounds are validated with
+        the saved counterpart and the hardware range. Invalid parameters are rejected
+        before saving settings or confirming. When is_auto_clear is set, confirmation
+        then runs factory reset, which preserves these settings.
+      operationId: confirmFinalTest
+      tags:
+        - factory
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                freq: {type: integer, minimum: 1, maximum: 65535, description: Normal operating frequency in MHz. Requires vol.}
+                vol: {type: number, minimum: 1, maximum: 1450, description: Fixed normal operating voltage in mV. Requires freq.}
+                voltageTuningEnabled: {type: boolean, description: Normal-operation automatic tuning switch.}
+                vtTargetTemp: {type: integer, minimum: 60, maximum: 66, default: 60, description: Automatic tuning PID target for normal operation in Celsius after confirmation.}
+                vtWarmupSec: {type: integer, minimum: 0, maximum: 600, default: 60, description: Normal-operation startup screening warmup in seconds after confirmation. Zero skips the wait. Omission preserves the stored value.}
+                vtSearchDirection: {type: string, enum: [down, up]}
+                vtMinVoltageMv: {type: integer, minimum: 1000, description: Search floor in mV.}
+                vtMaxVoltageMv: {type: integer, minimum: 1001, description: Search ceiling in mV. Must be above vtMinVoltageMv.}
+      responses:
+        '200':
+          description: Factory command result envelope. Invalid parameters return code -2.
+        '401':
+          description: Unauthorized - Client not in allowed network range
+
   /api/v1/stop_final_test:
     post:
       summary: Stop final test with forced result
@@ -917,7 +1856,13 @@ paths:
               properties:
                 errcode:
                   type: integer
-                  description: 0 forces pass, non-zero forces fail and is written into final test error_code
+                  format: uint32
+                  minimum: 0
+                  maximum: 4294967295
+                  description: >-
+                    Base aging error code. Zero forces pass and a non-zero value
+                    forces failure. Online FT retains the value; offline FT2
+                    prefixes its decimal representation with digit 9.
                 errmsg:
                   type: string
                   description: Optional message shown in the final test result
@@ -949,13 +1894,13 @@ paths:
   /api/system/identify:
     post:
       summary: Identify the device
-      description: Let the device say Hi!
+      description: Start a 30-second Hi! overlay or cancel an active identify request. The timer continues while the display is off or occupied by an upgrade.
       operationId: identifySystem
       tags:
         - system
       responses:
         '200':
-          description: Device identify initiated
+          description: Device identify started or stopped
         '401':
           description: Unauthorized - Client not in allowed network range
         '500':
@@ -964,7 +1909,11 @@ paths:
   /api/system:
     patch:
       summary: Update system settings
-      description: Updates system configuration settings
+      description: >-
+        Updates system configuration settings. A changed frequency or tuning search
+        bound clears the saved point for the resulting frequency and starts fresh
+        screening when automatic tuning is enabled. Saving the same values preserves
+        the saved point.
       operationId: updateSystemSettings
       tags:
         - system

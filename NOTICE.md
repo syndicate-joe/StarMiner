@@ -3,21 +3,21 @@
 This is a modified version of ESP-Miner (https://github.com/bitaxeorg/ESP-Miner),
 licensed under the GNU General Public License v3.0 (see LICENSE).
 
-- Version: `V1.0.1-rc.10-local.1`, the local edition of StarMiner firmware `V1.0.1-rc.10`
+- Version: `V1.0.1-rc.17-local.1`, the local edition of StarMiner firmware `V1.0.1-rc.17`
 - Based on upstream ESP-Miner commit `cebfd1ae` (2025-12-24, v2.13.0b1 + 10 commits)
-- Modified by the StarMiner firmware team between 2026-01-07 and 2026-09-14
-- Source commit of `V1.0.1-rc.10` in the development repository: `ee00d48f`
+- Modified by the StarMiner firmware team between 2026-01-07 and 2026-11-27
+- Source commit of `V1.0.1-rc.17` in the development repository: `3611084d`
 - Local edition prepared on 2026-12-21
 - Readme and build guide: branch `601a-local` of https://github.com/ustarminer/StarMiner
 
 ## Local edition
 
-The local edition is made from the source of StarMiner firmware `V1.0.1-rc.10` and runs without the
+The local edition is made from the source of StarMiner firmware `V1.0.1-rc.17` and runs without the
 StarMiner cloud service. It contains the Bluetooth setup service, the local TCP service on port
-10800, AxeOS, hardware revision detection and the factory test code.
+10800, AxeOS, voltage tuning, hardware revision detection and the factory test code.
 The device does not register with or log in to a cloud service, and it opens no MQTT session.
 
-Compared with the source of `V1.0.1-rc.10`:
+Compared with the source of `V1.0.1-rc.17`:
 
 - `main/http_client/http_client_stub.c` and `main/mqtt/mqtt_client_stub.c` take the place of the
   cloud session code (`http_client/http_client_core.c`, `http_client/http_client_sm.c`, `mqtt/mqtt_client.c`)
@@ -30,7 +30,7 @@ Compared with the source of `V1.0.1-rc.10`:
 
 ## Files changed relative to upstream `cebfd1ae`
 
-84 added, 81 modified, 11 deleted.
+102 added, 114 modified, 11 deleted.
 
 ```
 D	.github/workflows/build.yml
@@ -45,10 +45,21 @@ M	.gitignore
 M	CMakeLists.txt
 M	Makefile
 A	NOTICE.md
+M	components/asic/CMakeLists.txt
+M	components/asic/asic.c
 M	components/asic/bm1366.c
 M	components/asic/bm1368.c
 M	components/asic/bm1370.c
+M	components/asic/bm1397.c
+M	components/asic/common.c
+M	components/asic/frequency_transition_bmXX.c
+M	components/asic/include/asic.h
+M	components/asic/include/bm1366.h
+M	components/asic/include/bm1368.h
+M	components/asic/include/bm1370.h
 M	components/asic/include/common.h
+M	components/asic/include/frequency_transition_bmXX.h
+M	components/asic/serial.c
 M	components/connect/connect.c
 M	components/connect/include/connect.h
 M	components/stratum/include/mining.h
@@ -62,12 +73,16 @@ A	config-601x.cvs
 M	config-custom.cvs
 M	config.cvs.example
 D	doc/unit_testing.md
+M	flashing.md
 M	main/CMakeLists.txt
 M	main/Kconfig.projbuild
 M	main/adc.c
 M	main/adc.h
 A	main/app_version.c
 A	main/app_version.h
+M	main/bap/bap_handlers.c
+M	main/bap/bap_readme.md
+M	main/bap/bap_subscription.c
 A	main/ble/gatt_service.c
 A	main/ble/gatt_service.h
 A	main/certs/ca.crt.119.45.157.209
@@ -81,6 +96,8 @@ M	main/display.c
 M	main/display.h
 A	main/duid.c
 A	main/duid.h
+A	main/factory/aging_temperature_history.c
+A	main/factory/aging_temperature_history.h
 A	main/factory/factory_command_control.c
 A	main/factory/factory_command_control.h
 A	main/factory/factory_command_query.c
@@ -89,6 +106,7 @@ A	main/factory/factory_command_utils.c
 A	main/factory/factory_command_utils.h
 A	main/factory/factory_commands.c
 A	main/factory/factory_commands.h
+A	main/factory/factory_config_update.h
 A	main/factory/factory_self_test_support.c
 A	main/factory/factory_self_test_support.h
 A	main/factory/factory_session.c
@@ -97,18 +115,29 @@ A	main/factory/factory_settings.c
 A	main/factory/factory_settings.h
 A	main/factory/final_test_service.c
 A	main/factory/final_test_service.h
+A	main/factory/ft2_temperature_judge.c
+A	main/factory/ft2_temperature_judge.h
+A	main/factory/offline_aging_service.c
+A	main/factory/offline_aging_service.h
 M	main/global_state.h
 A	main/http_client/http_client.h
 A	main/http_client/http_client_internal.h
 A	main/http_client/http_client_payload.c
 A	main/http_client/http_client_stub.c
+M	main/http_server/axe-os/api/system/asic_settings.c
 M	main/http_server/axe-os/src/app/app-routing.module.ts
 M	main/http_server/axe-os/src/app/app.module.ts
 A	main/http_server/axe-os/src/app/components/ap-onboarding/ap-onboarding.component.html
 A	main/http_server/axe-os/src/app/components/ap-onboarding/ap-onboarding.component.scss
 A	main/http_server/axe-os/src/app/components/ap-onboarding/ap-onboarding.component.ts
+M	main/http_server/axe-os/src/app/components/edit/edit.component.html
+M	main/http_server/axe-os/src/app/components/edit/edit.component.spec.ts
+M	main/http_server/axe-os/src/app/components/edit/edit.component.ts
 A	main/http_server/axe-os/src/app/components/entry/entry.component.html
 A	main/http_server/axe-os/src/app/components/entry/entry.component.ts
+M	main/http_server/axe-os/src/app/components/home/home.component.html
+M	main/http_server/axe-os/src/app/components/home/home.component.spec.ts
+M	main/http_server/axe-os/src/app/components/home/home.component.ts
 M	main/http_server/axe-os/src/app/components/network/network.component.html
 M	main/http_server/axe-os/src/app/components/network/network.component.scss
 M	main/http_server/axe-os/src/app/components/network/network.component.ts
@@ -119,6 +148,7 @@ M	main/http_server/axe-os/src/app/components/pool/pool.component.html
 M	main/http_server/axe-os/src/app/components/pool/pool.component.ts
 M	main/http_server/axe-os/src/app/components/swarm/swarm.component.ts
 M	main/http_server/axe-os/src/app/components/system/system.component.html
+M	main/http_server/axe-os/src/app/components/system/system.component.spec.ts
 M	main/http_server/axe-os/src/app/components/system/system.component.ts
 M	main/http_server/axe-os/src/app/components/update/update.component.html
 M	main/http_server/axe-os/src/app/components/update/update.component.scss
@@ -131,7 +161,9 @@ M	main/http_server/axe-os/src/app/services/system.service.ts
 A	main/http_server/axe-os/src/assets/starminer.apple.app.png
 A	main/http_server/axe-os/src/assets/starminer.google.app.png
 A	main/http_server/axe-os/src/models/INetworkDiagnostics.ts
+M	main/http_server/axe-os/src/models/ISystemASIC.ts
 M	main/http_server/axe-os/src/models/ISystemInfo.ts
+A	main/http_server/axe-os/src/models/runtime-error-display.ts
 M	main/http_server/http_server.c
 M	main/http_server/http_server.h
 M	main/http_server/openapi.yaml
@@ -139,6 +171,7 @@ M	main/http_server/websocket.c
 M	main/input.c
 M	main/input.h
 M	main/logo.c
+M	main/lv_conf.h
 M	main/main.c
 A	main/mqtt/mqtt_client.h
 A	main/mqtt/mqtt_client_stub.c
@@ -150,12 +183,27 @@ M	main/nvs_config.c
 M	main/nvs_config.h
 M	main/power/TPS546.c
 M	main/power/TPS546.h
+M	main/power/asic_init.c
+M	main/power/asic_init.h
+M	main/power/asic_reset.c
+M	main/power/asic_reset.h
+M	main/power/power.c
+M	main/power/power.h
+A	main/power/startup_cooling.c
+A	main/power/startup_cooling.h
 M	main/power/vcore.c
 M	main/power/vcore.h
+A	main/power/voltage_tuning.c
+A	main/power/voltage_tuning.h
+A	main/power/voltage_tuning_config.c
+A	main/power/voltage_tuning_config.h
+A	main/power/voltage_tuning_search.h
+A	main/power/voltage_tuning_status.h
 A	main/power_profile.c
 A	main/power_profile.h
 A	main/runtime_error.c
 A	main/runtime_error.h
+A	main/runtime_error_display.h
 M	main/screen.c
 M	main/screen.h
 A	main/secret_token.c
@@ -172,6 +220,7 @@ M	main/system.c
 M	main/system.h
 M	main/tasks/asic_result_task.c
 M	main/tasks/asic_task.c
+M	main/tasks/asic_task.h
 M	main/tasks/create_jobs_task.c
 M	main/tasks/hashrate_monitor_task.c
 M	main/tasks/hashrate_monitor_task.h
@@ -206,7 +255,9 @@ A	main/usb_serial_jtag/usb_serial_jtag.h
 M	merge_bin.sh
 A	ota_settings_601.param
 A	package_with_config.sh
+M	partitions.csv
 M	readme.md
 A	sdkconfig
 M	sdkconfig.defaults
+A	tools/flash_esp32s3_firmware.py
 ```

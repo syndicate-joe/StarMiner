@@ -25,6 +25,8 @@
  *     voltage: 425 mV (to be confirmed); identification range: 351-450 mV.
  * V3: Fourth production batch with 1.5 TH/s parameter support. Nominal voltage:
  *     500 mV; identification range: 451-550 mV.
+ * V5: Special revision reported as 602a-5, with web options up to 1125 MHz;
+ *     identification range: 651-750 mV.
  */
 #define BOARD_HW_VERSION_0_MAX_MV 250
 #define BOARD_HW_VERSION_FIRST_CENTER_MV 300
@@ -175,6 +177,11 @@ static bool board_adc_is_hw_version_v3(void)
 {
     return s_board_adc_hw_version == 3;
 }
+
+bool device_config_is_hw_version_v5(void)
+{
+    return s_board_adc_hw_version == 5;
+}
 #else
 static bool board_adc_is_hw_version_v1_or_later(void)
 {
@@ -187,6 +194,11 @@ static bool board_adc_is_hw_version_v2_or_later(void)
 }
 
 static bool board_adc_is_hw_version_v3(void)
+{
+    return false;
+}
+
+bool device_config_is_hw_version_v5(void)
 {
     return false;
 }
@@ -213,6 +225,14 @@ static void apply_board_runtime_overrides(DeviceConfig *config)
         ESP_LOGI(TAG,
                  "Board Version %s HW_VERSION_3, using extended BM1370 frequency and voltage options",
                  config->board_version);
+    }
+
+    if (strcmp(config->board_version, "601a") == 0 && device_config_is_hw_version_v5()) {
+        config->family.asic.default_frequency_mhz = 1000;
+        config->family.asic.default_voltage_mv = 1320;
+        config->family.asic.frequency_options = BM1370_HW_VERSION_5_FREQUENCY_OPTIONS;
+        config->family.asic.voltage_options = BM1370_HW_VERSION_5_VOLTAGE_OPTIONS;
+        ESP_LOGI(TAG, "Board Version 601a HW_VERSION_5, using BM1370 web options up to 1125 MHz and 1400 mV");
     }
 }
 
@@ -343,6 +363,9 @@ void device_config_format_hardware_version(const DeviceConfig *config, char *out
 #if CONFIG_BOARD_POWER_INPUT_ADC_DETECT_ENABLED
     if (config != NULL && config->hw_ver_detect) {
         int hw_version = s_board_adc_hw_version == BOARD_HW_VERSION_UNKNOWN ? BOARD_HW_VERSION_FALLBACK : s_board_adc_hw_version;
+        if (strcmp(board_version, "601a") == 0 && hw_version == 5) {
+            board_version = "602a";
+        }
         snprintf(out, out_len, "%s-%d", board_version, hw_version);
         return;
     }

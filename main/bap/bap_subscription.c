@@ -8,6 +8,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -119,9 +120,9 @@ void BAP_send_subscription_update(GlobalState *state) {
         return;
     }
 
-    uint32_t current_time = esp_timer_get_time() / 1000;
-
     if (bap_subscription_mutex != NULL && xSemaphoreTake(bap_subscription_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        // A renewal can arrive while we wait; take time after acquiring its lock.
+        uint32_t current_time = esp_timer_get_time() / 1000;
         const uint32_t SUBSCRIPTION_TIMEOUT_MS = 5 * 60 * 1000;
 
         for (int i = 0; i < BAP_PARAM_UNKNOWN; i++) {
@@ -159,6 +160,13 @@ void BAP_send_subscription_update(GlobalState *state) {
                             
                             snprintf(temp_str, sizeof(temp_str), "%f", state->POWER_MANAGEMENT_MODULE.vr_temp);
                             BAP_send_message_with_queue(BAP_CMD_RES, "vrTemp", temp_str);
+                            float ambi_temp = state->POWER_MANAGEMENT_MODULE.ambi_temp;
+                            if (isfinite(ambi_temp)) {
+                                snprintf(temp_str, sizeof(temp_str), "%.2f", ambi_temp);
+                            } else {
+                                snprintf(temp_str, sizeof(temp_str), "null");
+                            }
+                            BAP_send_message_with_queue(BAP_CMD_RES, "ambi_temp", temp_str);
                         }
                         break;
                         
@@ -249,8 +257,6 @@ static void subscription_update_task(void *pvParameters) {
         BAP_send_subscription_update(state);
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
-    
-    vTaskDelete(NULL);
 }
 
 static void mode_management_task(void *pvParameters) {
@@ -324,16 +330,14 @@ esp_err_t BAP_start_subscription_task(GlobalState *state) {
         ESP_LOGE(TAG, "Invalid global state");
         return ESP_ERR_INVALID_ARG;
     }
-    
-    xTaskCreate(
-        subscription_update_task,
-        "subscription_up",
-        8192,
-        state,
-        5,
-        &subscription_task_handle
-    );
 
-    //ESP_LOGI(TAG, "Subscription update task started");
+    if (xTaskCreateWithCaps(subscription_update_task, "subscription_up", 8192, state, 5,
+                           &subscription_task_handle, MALLOC_CAP_SPIRAM) != pdPASS) {
+        ESP_LOGW(TAG, "Subscription task PSRAM allocation failed, falling back to internal RAM");
+        if (xTaskCreate(subscription_update_task, "subscription_up", 8192, state, 5,
+                        &subscription_task_handle) != pdPASS) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
     return ESP_OK;
 }

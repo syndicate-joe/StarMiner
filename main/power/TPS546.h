@@ -108,6 +108,7 @@ typedef struct
 #define ON_OFF_CONFIG_CP        0x04 // Act on CONTROL pin (and (01h) OPERATION Command if configured by bit [3]) to start/stop power conversion.
 #define ON_OFF_CONFIG_POLARITY  0x02 // CONTROL pin has active high polarity.
 #define ON_OFF_CONFIG_DELAY     0x01 // When power conversion is commanded OFF by the CONTROL pin (must be configured to respect the CONTROL pin as above), stop power conversion immediately.
+#define TPS546_INIT_ON_OFF_CONFIG (ON_OFF_CONFIG_PU | ON_OFF_CONFIG_CMD | ON_OFF_CONFIG_CP | ON_OFF_CONFIG_POLARITY | ON_OFF_CONFIG_DELAY)
 
 //// STATUS_WORD Offsets
 #define TPS546_STATUS_VOUT    0x8000 //bit 15
@@ -203,11 +204,16 @@ esp_err_t TPS546_init(TPS546_CONFIG config, bool apply_ovf_fix);
 void TPS546_read_mfr_info(uint8_t *);
 int TPS546_get_frequency(void);
 void TPS546_set_frequency(int);
-int TPS546_get_temperature(void);
+float TPS546_get_temperature(void);
 float TPS546_get_vin(void);
 float TPS546_get_iout(void);
+esp_err_t TPS546_read_iout(float *amps);
 float TPS546_get_vout(void);
+// Configured regulator output floor, before ASIC voltage-domain conversion.
+float TPS546_get_vout_min(void);
+float TPS546_get_vout_max(void);
 esp_err_t TPS546_set_vout(float volts);
+bool TPS546_verify_vout_command(float volts);
 void TPS546_show_voltage_settings(void);
 void TPS546_print_status(void);
 

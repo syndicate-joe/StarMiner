@@ -5,6 +5,7 @@
 #include "global_state.h"
 #include "asic.h"
 #include "http_server.h"
+#include "voltage_tuning_config.h"
 
 static int system_asic_prebuffer_len = 256;
 
@@ -64,6 +65,14 @@ esp_err_t GET_system_asic(httpd_req_t *req)
         count++;
     }
     cJSON_AddItemToObject(root, "voltageOptions", voltageOptions);
+
+    if (voltage_tuning_supported(GLOBAL_STATE)) {
+        cJSON *limits = cJSON_AddObjectToObject(root, "voltageTuningLimits");
+        if (limits != NULL) {
+            cJSON_AddNumberToObject(limits, "minMv", voltage_tuning_hardware_floor());
+            cJSON_AddNumberToObject(limits, "maxMv", voltage_tuning_config_ceiling_limit(GLOBAL_STATE, VT_CONFIG_NORMAL));
+        }
+    }
 
     esp_err_t res = HTTP_send_json(req, root, &system_asic_prebuffer_len);
 

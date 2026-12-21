@@ -5,6 +5,8 @@
 
 #include "cJSON.h"
 
+// Copy the startup WWW version cache; no filesystem/Flash I/O, safe on PSRAM stacks.
+void http_server_get_web_version(char *version, size_t size);
 esp_err_t is_network_allowed(httpd_req_t * req);
 esp_err_t start_rest_server(void *pvParameters);
 void http_server_stop_for_upgrade(void);

@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 
 #include "asic.h"
+#include "voltage_tuning.h"
 
 static const char *TAG = "asic_task";
 
@@ -18,15 +19,14 @@ void ASIC_task(void *pvParameters)
 {
     GlobalState *GLOBAL_STATE = (GlobalState *)pvParameters;
 
-    //initialize the semaphore
-    GLOBAL_STATE->ASIC_TASK_MODULE.semaphore = xSemaphoreCreateBinary();
-
-    GLOBAL_STATE->ASIC_TASK_MODULE.active_jobs = heap_caps_malloc(sizeof(bm_job *) * 128, MALLOC_CAP_SPIRAM);
-    GLOBAL_STATE->valid_jobs = heap_caps_malloc(sizeof(uint8_t) * 128, MALLOC_CAP_SPIRAM);
-    for (int i = 0; i < 128; i++)
-    {
-        GLOBAL_STATE->ASIC_TASK_MODULE.active_jobs[i] = NULL;
-        GLOBAL_STATE->valid_jobs[i] = 0;
+    // ASIC initialization already allocated buffers and sent the first offline work.
+    if (!GLOBAL_STATE->ASIC_TASK_MODULE.semaphore)
+        GLOBAL_STATE->ASIC_TASK_MODULE.semaphore = xSemaphoreCreateBinary();
+    if (!GLOBAL_STATE->ASIC_TASK_MODULE.semaphore || !GLOBAL_STATE->ASIC_TASK_MODULE.active_jobs ||
+        !GLOBAL_STATE->valid_jobs) {
+        ESP_LOGE(TAG, "ASIC work buffers unavailable");
+        vTaskDelete(NULL);
+        return;
     }
 
     double asic_job_frequency_ms = ASIC_get_asic_job_frequency_ms(GLOBAL_STATE);
@@ -43,15 +43,17 @@ void ASIC_task(void *pvParameters)
         }
 
         // Check if ASIC is initialized before trying to send work
-        if (!GLOBAL_STATE->ASIC_initalized) {
+        if (!GLOBAL_STATE->ASIC_initalized || !voltage_tuning_ready(GLOBAL_STATE)) {
             vTaskDelay(100 / portTICK_PERIOD_MS);
             continue;
         }
         
         bm_job *next_bm_job = (bm_job *)queue_dequeue(&GLOBAL_STATE->ASIC_jobs_queue);
+        if (!next_bm_job) continue;
     
         //(*GLOBAL_STATE->ASIC_functions.send_work_fn)(GLOBAL_STATE, next_bm_job); // send the job to the ASIC
-        ASIC_send_work(GLOBAL_STATE, next_bm_job);
+        if (!GLOBAL_STATE->ASIC_initalized || !ASIC_send_work(GLOBAL_STATE, next_bm_job))
+            free_bm_job(next_bm_job);
 
         // Time to execute the above code is ~0.3ms
         // Delay for ASIC(s) to finish the job

@@ -5,6 +5,34 @@
 #include "utils.h"
 #include "mbedtls/sha256.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+
+bm_job *bm_job_alloc(void)
+{
+    return heap_caps_calloc(1, sizeof(bm_job), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+}
+
+bool bm_job_set_identifiers(bm_job *job, const char *jobid, const char *extranonce2)
+{
+    if (!job || !jobid || !extranonce2) return false;
+
+    size_t jobid_len = strlen(jobid) + 1;
+    size_t extranonce2_len = strlen(extranonce2) + 1;
+    char *new_jobid = heap_caps_malloc(jobid_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!new_jobid) return false;
+    char *new_extranonce2 = heap_caps_malloc(extranonce2_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!new_extranonce2) {
+        free(new_jobid);
+        return false;
+    }
+    memcpy(new_jobid, jobid, jobid_len);
+    memcpy(new_extranonce2, extranonce2, extranonce2_len);
+    free(job->jobid);
+    free(job->extranonce2);
+    job->jobid = new_jobid;
+    job->extranonce2 = new_extranonce2;
+    return true;
+}
 
 void free_bm_job(bm_job *job)
 {

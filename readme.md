@@ -1,9 +1,6 @@
-[![](https://dcbadge.vercel.app/api/server/3E8ca2dkcC)](https://discord.gg/osmu)
-
 ![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/ustarminer/StarMiner/total)
 ![GitHub commit activity](https://img.shields.io/github/commit-activity/t/ustarminer/StarMiner)
 ![GitHub contributors](https://img.shields.io/github/contributors/ustarminer/StarMiner)
-![Alt](https://repobeats.axiom.co/api/embed/70889479b1e002c18a184b05bc5cbf2ed3718579.svg "Repobeats analytics image")
 
 <p align="center">
   <img src="image/logo1.png" alt="StarMiner brand trademark" width="420">
@@ -11,7 +8,7 @@
 
 <h1 align="center">StarMiner ESP-Miner</h1>
 
-StarMiner ESP-Miner is a firmware fork for StarMiner, a DC 12V Bitaxe-derived open hardware miner design. It is based on the open source ESP-Miner firmware for the [Bitaxe](https://github.com/bitaxeorg/bitaxe) and keeps the AxeOS web interface and ESP-IDF build flow.
+StarMiner ESP-Miner is a firmware fork for StarMiner, a DC 12V Bitaxe-derived open hardware miner design. It is based on the open source ESP-Miner firmware for the [Bitaxe](https://github.com/bitaxeorg) and keeps the AxeOS web interface and ESP-IDF build flow.
 
 For stock Bitaxe hardware, use the upstream [ESP-Miner releases](https://github.com/bitaxeorg/ESP-Miner/releases/latest) and upstream [factory image flashing instructions](https://github.com/bitaxeorg/ESP-Miner/blob/master/flashing.md). For StarMiner DC 12V boards, build and flash images from this fork with the matching `config-601a.cvs` file.
 

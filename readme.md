@@ -109,7 +109,7 @@ components/
     stratum/               Stratum client
     connect/               Wi-Fi and time
     dns_server/            DNS server for the access point mode
-test-kit/                  test programs: request rules, unit tests in the emulator
+test-kit/                  test programs: request rules, unit tests in the emulator, device tests
 tools/                     batch flashing tool and upstream helper scripts
 ```
 
@@ -321,17 +321,31 @@ git checkout V1.0.1-rc.17-local.2
 
 ## Testing
 
-The folder [`test-kit/`](./test-kit/README.md) contains test programs that run on your own computer:
+Firmware built from `V1.0.1-rc.17-local.2` was tested on real 601a hardware on 2026-12-21. It was installed over USB and connected to Wi-Fi through the hotspot page of the device. An unattended functional pass followed: 372 checks in about three hours. The pass covered:
+
+- mining on a public pool, and the change to the fallback pool and back;
+- the web interface and the local TCP service on port 10800, with their request rules, time limits and the placeholder `*****`;
+- settings, restart, sleep, schedules and time zones;
+- voltage tuning, fan control and the fixed core voltage;
+- the installation of firmware and web files through the web interface, the refusal of damaged files, and the recovery page.
+
+The folder [`test-kit/`](./test-kit/README.md) contains test programs that run on your own computer. The device test covers 253 checks selected from that pass:
 
 | Folder | What it checks | What it needs |
 |---|---|---|
 | `test-kit/host/` | the request rules in `main/request_guard.h`, 215 cases | GCC or Clang |
 | `test-kit/emulator/` | the 23 unit tests of `test-ci/`, in the ESP32-S3 emulator | ESP-IDF v5.5.2 |
+| `test-kit/device/` | a running 601a in your own network, 253 checks | Python 3 |
 
 ```sh
 test-kit/host/run.sh
 test-kit/emulator/run.sh
+python3 test-kit/device/device_test.py 192.168.1.50
 ```
+
+Without further arguments, the device test only reads. The other levels change settings and put them back; the readme of the folder describes each level.
+
+On 2026-12-22 the device received its Wi-Fi settings over Bluetooth, and all levels of the device test ran on it. The result: 251 passed, 0 failed, 2 skipped.
 
 The workflow files `build.yml` and `software-tests.yml` in `.github/workflows/` run the build of [`BUILD.md`](./BUILD.md), the unit tests and the 215 cases for each push to this branch and for each pull request to it.
 

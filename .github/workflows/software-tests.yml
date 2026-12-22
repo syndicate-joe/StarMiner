@@ -1,0 +1,43 @@
+name: Software Tests
+on:
+  push:
+    branches: [601a-local]
+  pull_request:
+    branches: [601a-local]
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  contents: read
+
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Build test-ci and run it in the emulator
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.5.2
+          target: esp32s3
+          command: test-kit/emulator/run.sh
+          path: '.'
+
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-tests-log
+          path: build/test-ci/unit-tests.log
+
+  request-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Run the cases for main/request_guard.h
+        run: test-kit/host/run.sh

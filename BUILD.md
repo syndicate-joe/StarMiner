@@ -35,7 +35,7 @@ cd StarMiner
 git checkout V1.0.1-rc.17-local.2
 ```
 
-The other tags are `V1.0.1-rc.17-local.1` and `V1.0.1-rc.10-local.1`; the readme describes the three tags. The tags hold the source only. This guide and the readme of the local edition are in the newest commit of the branch `601a-local`.
+The other tags are `V1.0.1-rc.17-local.1` and `V1.0.1-rc.10-local.1`; the readme describes the three tags. The tags hold the source only. This guide, the readme of the local edition, the test kit and the workflow files are on the branch `601a-local`.
 
 ### Step 2: load ESP-IDF v5.5.2
 

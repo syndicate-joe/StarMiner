@@ -8,7 +8,8 @@ licensed under the GNU General Public License v3.0 (see LICENSE).
 - Modified by the StarMiner firmware team between 2026-01-07 and 2026-11-27
 - Source commit of `V1.0.1-rc.17` in the development repository: `3611084d`
 - Local edition prepared on 2026-12-21
-- Readme and build guide: branch `601a-local` of https://github.com/ustarminer/StarMiner
+- Test kit and workflow files prepared on 2026-12-22
+- Readme, build guide, test kit and workflow files: branch `601a-local` of https://github.com/ustarminer/StarMiner
 
 ## Local edition
 
@@ -53,18 +54,20 @@ Compared with the source of `V1.0.1-rc.17`:
 
 ## Files changed relative to upstream `cebfd1ae`
 
-103 added, 114 modified, 11 deleted.
+109 added, 115 modified, 10 deleted on the branch `601a-local`. The tag `V1.0.1-rc.17-local.2` counts 103, 114 and 11.
 
 ```
-D	.github/workflows/build.yml
+M	.github/workflows/build.yml
 D	.github/workflows/docker.yml
 D	.github/workflows/release-beta.yml
 D	.github/workflows/release-factory-beta.yml
 D	.github/workflows/release-factory.yml
 D	.github/workflows/release.yml
+A	.github/workflows/software-tests.yml
 D	.github/workflows/unittest-results.yml
 D	.github/workflows/unittest.yml
 M	.gitignore
+A	BUILD.md
 M	CMakeLists.txt
 M	Makefile
 A	NOTICE.md
@@ -283,5 +286,9 @@ M	partitions.csv
 M	readme.md
 A	sdkconfig
 M	sdkconfig.defaults
+A	test-kit/README.md
+A	test-kit/emulator/run.sh
+A	test-kit/host/run.sh
+A	test-kit/host/test_request_guard.c
 A	tools/flash_esp32s3_firmware.py
 ```

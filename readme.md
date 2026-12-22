@@ -23,6 +23,7 @@ The firmware is a modified version of [ESP-Miner](https://github.com/bitaxeorg/E
 - [Factory test and device identity](#factory-test-and-device-identity)
 - [Network connections](#network-connections)
 - [Building and installing](#building-and-installing)
+- [Testing](#testing)
 - [Checks on the published source](#checks-on-the-published-source)
 - [Licence](#licence)
 
@@ -83,6 +84,7 @@ readme.md                  this file
 BUILD.md                   how to build and install the firmware
 NOTICE.md                  upstream commit, dates of the changes, list of changed files
 LICENSE                    text of the GNU General Public License v3.0
+.github/workflows/         build and software tests on GitHub
 package_with_config.sh     build script: firmware, settings partition, complete image, upgrade package
 config-601a.cvs            board settings of the 601a, source of the settings partition
 partitions.csv             flash layout
@@ -107,6 +109,7 @@ components/
     stratum/               Stratum client
     connect/               Wi-Fi and time
     dns_server/            DNS server for the access point mode
+test-kit/                  test programs: request rules, unit tests in the emulator
 tools/                     batch flashing tool and upstream helper scripts
 ```
 
@@ -139,7 +142,7 @@ The table counts the files of `V1.0.1-rc.17-local.2` against the upstream commit
 | Top folder: build scripts, board settings, notices | top folder | 6 | 4,963 | 11 | +107 / −14 |
 | **Total** | | **103** | **34,503** | **114** | **+15,319 / −1,339** |
 
-Eleven upstream files are not in this branch: the eight CI workflow files in `.github/workflows/`, `doc/unit_testing.md`, and the GitHub update service of AxeOS with its test file.
+Ten upstream files are not in this branch: seven CI workflow files in `.github/workflows/`, `doc/unit_testing.md`, and the GitHub update service of AxeOS with its test file.
 
 ## Firmware map
 
@@ -316,6 +319,22 @@ git checkout V1.0.1-rc.17-local.2
 ./package_with_config.sh --release --non-factory --lt-upgrade 601a
 ```
 
+## Testing
+
+The folder [`test-kit/`](./test-kit/README.md) contains test programs that run on your own computer:
+
+| Folder | What it checks | What it needs |
+|---|---|---|
+| `test-kit/host/` | the request rules in `main/request_guard.h`, 215 cases | GCC or Clang |
+| `test-kit/emulator/` | the 23 unit tests of `test-ci/`, in the ESP32-S3 emulator | ESP-IDF v5.5.2 |
+
+```sh
+test-kit/host/run.sh
+test-kit/emulator/run.sh
+```
+
+The workflow files `build.yml` and `software-tests.yml` in `.github/workflows/` run the build of [`BUILD.md`](./BUILD.md), the unit tests and the 215 cases for each push to this branch and for each pull request to it.
+
 ## Checks on the published source
 
 - The three tags were cloned and built on 2026-12-21 in a clean container (`espressif/idf:v5.5.2` with Node.js 22), with the commands in `BUILD.md`. All three builds complete. The application images report the versions `V1.0.1-rc.17-local.2`, `V1.0.1-rc.17-local.1` and `V1.0.1-rc.10-local.1`, the project name `esp-miner` and ESP-IDF `v5.5.2`.
@@ -324,7 +343,7 @@ git checkout V1.0.1-rc.17-local.2
 - Every source file that is built into the firmware was compared with the source of the firmware version. The only differences are the ones that `NOTICE.md` lists.
 - The functions of `main/request_guard.h` were run in a host test with 215 cases, compiled with the address and undefined-behaviour checks of GCC. Each correction was reviewed line by line together with the code that calls it.
 - The linked application contains no function of the ESP-IDF MQTT client.
-- The file paths, function names and constants in this readme were checked against the tree of `V1.0.1-rc.17-local.2` with a script.
+- The file paths, function names and constants in this readme were checked against the tree of `V1.0.1-rc.17-local.2`, and those of the test kit against this branch, with a script.
 
 ## Licence
 

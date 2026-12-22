@@ -1,3 +1,9 @@
+# Runs the software tests of test-kit/ on GitHub.
+#
+# Copyright (C) 2026 StarMiner, https://github.com/ustarminer
+# Written by SatSmith, https://github.com/satsmith
+# SPDX-License-Identifier: GPL-3.0-only
+
 name: Software Tests
 on:
   push:
@@ -32,6 +38,52 @@ jobs:
         with:
           name: unit-tests-log
           path: build/test-ci/unit-tests.log
+
+  # the whole firmware in the emulator, without the parts that need the board
+  firmware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      # the version string comes from git describe, which needs the history and the tags
+      - name: Checkout repo
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Build web dist
+        working-directory: ./main/http_server/axe-os
+        run: |
+          npm ci
+          npm run build
+
+      # step 3 of BUILD.md
+      - name: Put LVGL 9.3.0 into the project
+        run: |
+          curl -fL -o /tmp/lvgl-9.3.0.zip https://components-file.espressif.com/components/lvgl/lvgl/9.3.0/lvgl__lvgl-v9.3.0.zip
+          echo "414f35a6cbeb4313ac2ca8324aa2e6c427cfd72acd9e66b172c77be1d9625dfd  /tmp/lvgl-9.3.0.zip" | sha256sum -c -
+          mkdir -p components/lvgl__lvgl && unzip -q /tmp/lvgl-9.3.0.zip -d components/lvgl__lvgl
+
+      - name: Build the firmware, start it in the emulator and run the device tests on it
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.5.2
+          target: esp32s3
+          command: test-kit/emulator/firmware.sh
+          path: '.'
+
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-test-logs
+          path: |
+            build/emulator/results*.txt
+            build/emulator/serial.log
 
   request-rules:
     runs-on: ubuntu-latest

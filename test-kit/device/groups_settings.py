@@ -1,8 +1,11 @@
+# Copyright (C) 2026 StarMiner, https://github.com/ustarminer
+# Written by SatSmith, https://github.com/satsmith
+# SPDX-License-Identifier: GPL-3.0-only
 """Groups of the level "settings": a value is stored, read back and taken back. Nothing restarts the device."""
 import json
 import time
 
-from device_client import MASK, Skip, digest, hashing, num, password_hidden, password_state, same
+from device_client import MASK, Skip, digest, num, password_hidden, password_state, same
 from groups_read import PUBLIC
 
 STORED = (('displayTimeout', 10), ('rotation', 180), ('invertscreen', 1), ('temptarget', 62), ('minFanSpeed', 30),
@@ -137,7 +140,7 @@ def service_settings(kit):
         kit.check('upgrade %s is refused' % title, reply.brief(), reply.refused())
     time.sleep(3)
     text, running = kit.no_restart_since(mark)
-    kit.check('the device keeps running', text, running and hashing(web.info()))
+    kit.check('the device keeps running', text, running and kit.awake(web.info()))
     kit.check_settings(start)
 
 
@@ -205,7 +208,7 @@ def tuning_rules(kit):
     kit.check('the stored tuning results', '%d entries' % len(stored_before), web.tuned_frequencies() == stored_before)
     text, running = kit.no_restart_since(mark)
     now = web.info() or {}
-    kit.check('no restart and no new search', '%s, stage %s' % (text, now.get('vtStage')), running and hashing(now) and num(now, 'vtStage') != 1)
+    kit.check('no restart and no new search', '%s, stage %s' % (text, now.get('vtStage')), running and kit.awake(now) and num(now, 'vtStage') != 1)
 
 
 GROUPS = {'settings': settings, 'service-settings': service_settings, 'access-write': access_write,

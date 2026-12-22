@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 StarMiner, https://github.com/ustarminer
+# Written by SatSmith, https://github.com/satsmith
+# SPDX-License-Identifier: GPL-3.0-only
 """Checks of the StarMiner 601a firmware on a device in the local network.
 
   device_test.py ADDRESS                    the level "read": nothing is changed
@@ -19,7 +22,7 @@ import groups_power
 import groups_read
 import groups_settings
 import groups_update
-from device_client import SETTINGS, Kit, Service, Skip, Web, asleep, local_address, same
+from device_client import SETTINGS, Kit, Service, Skip, Web, local_address, same
 
 LEVELS = (
     ('read', groups_read.GROUPS, 'nothing on the device changes'),
@@ -29,6 +32,8 @@ LEVELS = (
     ('update', groups_update.GROUPS, 'the firmware and the web files of your build are installed'),
 )
 ALL = {name: call for _, groups, _ in LEVELS for name, call in groups.items()}
+# groups that make no sense in the emulator: they are about pools, power, temperature and the fan
+BOARD_ONLY = set(groups_power.GROUPS) | {'schedule', 'edges', 'zone', 'fallback', 'codes'}
 SAVED = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'device-test-settings.json')
 
 
@@ -86,7 +91,7 @@ def put_back(kit, saved):
         web.call('POST', '/api/system/restart')
         done.append('restart')
         kit.wait_restart(mark)
-    elif asleep(web.info()) and not saved['schedule']:
+    elif kit.asleep(web.info()) and not saved['schedule']:
         service.post('/api/v1/power_on')
         done.append('power_on')
         kit.wait_restart(mark)
@@ -98,6 +103,9 @@ def put_back(kit, saved):
 def run_group(kit, name, saved):
     kit.group = name
     print('\n%s: %s' % (name, summary(ALL[name])), flush=True)
+    if kit.emulator and name in BOARD_ONLY:
+        kit.check('group skipped', 'not in the emulator', None)
+        return
     try:
         ALL[name](kit)
     except Skip as reason:
@@ -118,6 +126,7 @@ def arguments():
     parser.add_argument('--www', metavar='FILE', help='web files of your build (www.bin), for the level "update"')
     parser.add_argument('--output', metavar='FILE', help='write the table of results to this file as well')
     parser.add_argument('--yes', action='store_true', help='do not ask before the levels that change something')
+    parser.add_argument('--emulator', action='store_true', help='the firmware runs in the emulator: skip what needs the board, and do not ask')
     parser.add_argument('--restore', action='store_true', help='put back what an interrupted run saved')
     parser.add_argument('--list', action='store_true', help='show levels and groups')
     parser.add_argument('--web-port', type=int, default=80, help='port of the web server (default 80)')
@@ -154,7 +163,7 @@ def main():
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
-    kit = Kit(Web(options.address, options.web_port), Service(options.address, options.service_port), files)
+    kit = Kit(Web(options.address, options.web_port), Service(options.address, options.service_port), files, options.emulator)
     info = kit.web.info()
     if info is None or not kit.service.wait_ready(20):
         raise SystemExit('The device does not answer on ports %d and %d.' % (options.web_port, options.service_port))
@@ -175,11 +184,11 @@ def main():
             raise SystemExit('The levels that change something are made for the board 601a.')
         for level, change in changes:
             print('%s: %s' % (level, change))
-        if not options.yes and input('Type "yes" to start: ').strip() != 'yes':
+        if not (options.yes or options.emulator) and input('Type "yes" to start: ').strip() != 'yes':
             return 1
         saved = save_state(kit, info, SAVED)
 
-    began = time.time()
+    began = time.monotonic()
     complete = saved is None
     try:
         for name in wanted:
@@ -187,7 +196,7 @@ def main():
         complete = saved is None or put_back(kit, saved)[1]
     finally:
         counts = [sum(1 for r in kit.results if r[4] is state) for state in (True, False, None)]
-        result = 'RESULT  %d passed, %d failed, %d skipped, %d minutes' % (counts[0], counts[1], counts[2], round((time.time() - began) / 60))
+        result = 'RESULT  %d passed, %d failed, %d skipped, %d minutes' % (counts[0], counts[1], counts[2], round((time.monotonic() - began) / 60))
         print('\n' + result)
         for row in kit.results:
             if row[4] is False:

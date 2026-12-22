@@ -109,7 +109,7 @@ components/
     stratum/               Stratum client
     connect/               Wi-Fi and time
     dns_server/            DNS server for the access point mode
-test-kit/                  test programs: request rules, unit tests in the emulator, device tests
+test-kit/                  test programs: request rules, unit tests and firmware in the emulator, device tests
 tools/                     batch flashing tool and upstream helper scripts
 ```
 
@@ -331,23 +331,27 @@ Firmware built from `V1.0.1-rc.17-local.2` was tested on real 601a hardware on 2
 
 The folder [`test-kit/`](./test-kit/README.md) contains test programs that run on your own computer. The device test covers 253 checks selected from that pass:
 
-| Folder | What it checks | What it needs |
+| Program | What it checks | What it needs |
 |---|---|---|
-| `test-kit/host/` | the request rules in `main/request_guard.h`, 215 cases | GCC or Clang |
-| `test-kit/emulator/` | the 23 unit tests of `test-ci/`, in the ESP32-S3 emulator | ESP-IDF v5.5.2 |
-| `test-kit/device/` | a running 601a in your own network, 253 checks | Python 3 |
+| `test-kit/host/run.sh` | the request rules in `main/request_guard.h`, 215 cases | GCC or Clang |
+| `test-kit/emulator/run.sh` | the 23 unit tests of `test-ci/`, in the ESP32-S3 emulator | ESP-IDF v5.5.2 |
+| `test-kit/emulator/firmware.sh` | the whole firmware in the ESP32-S3 emulator, with 178 checks of the device test | ESP-IDF v5.5.2, Node.js 22 |
+| `test-kit/device/device_test.py` | a running 601a in your own network, 253 checks | Python 3 |
 
 ```sh
 test-kit/host/run.sh
 test-kit/emulator/run.sh
+test-kit/emulator/firmware.sh
 python3 test-kit/device/device_test.py 192.168.1.50
 ```
+
+`firmware.sh` needs no board. It builds this source, starts it in the emulator of Espressif, and uses it the way a browser and an app do: it changes settings, restarts the firmware, puts it to sleep and installs an update. The source stays as it is for this; one extra component of the test build leaves out the parts that belong to the board.
 
 Without further arguments, the device test only reads. The other levels change settings and put them back; the readme of the folder describes each level.
 
 On 2026-12-22 the device received its Wi-Fi settings over Bluetooth, and all levels of the device test ran on it. The result: 251 passed, 0 failed, 2 skipped.
 
-The workflow files `build.yml` and `software-tests.yml` in `.github/workflows/` run the build of [`BUILD.md`](./BUILD.md), the unit tests and the 215 cases for each push to this branch and for each pull request to it.
+The workflow files `build.yml` and `software-tests.yml` in `.github/workflows/` run the build of [`BUILD.md`](./BUILD.md), the 215 cases, the unit tests and the whole firmware in the emulator for each push to this branch and for each pull request to it.
 
 ## Checks on the published source
 
@@ -367,4 +371,4 @@ Source location: https://github.com/ustarminer/StarMiner/tree/601a-local
 
 ## Maintainer
 
-<img src="https://github.com/satsmith.png?size=40" width="20" height="20" alt=""> Maintained by [SatSmith](https://github.com/satsmith) for StarMiner · [satsmith.github.io](https://satsmith.github.io)
+<img src="https://github.com/satsmith.png?size=40" width="20" height="20" alt=""> Maintained by [SatSmith](https://github.com/satsmith) ([satsmith.github.io](https://satsmith.github.io)) for [StarMiner](https://github.com/ustarminer) ([ustarminer.github.io](https://ustarminer.github.io))

@@ -4,6 +4,10 @@
 # Needs an activated ESP-IDF v5.5.2 environment and its emulator:
 #     python "$IDF_PATH/tools/idf_tools.py" install qemu-xtensa && . "$IDF_PATH/export.sh"
 # usage: run.sh [output folder]      the default is build/test-ci/ in the repository
+#
+# Copyright (C) 2026 StarMiner, https://github.com/ustarminer
+# Written by SatSmith, https://github.com/satsmith
+# SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 out=${1:-$root/build/test-ci}

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 StarMiner, https://github.com/ustarminer
+# Written by SatSmith, https://github.com/satsmith
+# SPDX-License-Identifier: GPL-3.0-only
 """Groups of the level "power": fan speed, target temperature and core voltage, inside the ranges of the web interface."""
 import time
 
@@ -32,23 +35,23 @@ def tuning_off(kit, volts=None):
 
 def steady(kit, limit=180, window=60):
     """Mean fan setting and chip temperature of the last minute, once both are steady or the limit is reached."""
-    began, samples = time.time(), []
+    began, samples = time.monotonic(), []
     while True:
         info = kit.web.info(timeout=5)
         if info is not None:
-            samples.append((time.time(), num(info, 'fanspeed'), num(info, 'temp')))
-        recent = [s for s in samples if s[0] >= time.time() - window] or [(0, 0.0, 0.0)]
+            samples.append((time.monotonic(), num(info, 'fanspeed'), num(info, 'temp')))
+        recent = [s for s in samples if s[0] >= time.monotonic() - window] or [(0, 0.0, 0.0)]
         fans, temps = [s[1] for s in recent], [s[2] for s in recent]
         full = len(recent) >= 6 and recent[0][0] - samples[0][0] > 0
-        if time.time() - began >= limit or (full and max(temps) - min(temps) <= 1.2 and max(fans) - min(fans) <= 3):
+        if time.monotonic() - began >= limit or (full and max(temps) - min(temps) <= 1.2 and max(fans) - min(fans) <= 3):
             return sum(fans) / len(fans), sum(temps) / len(temps)
         time.sleep(6)
 
 
 def steady_fan(kit, limit=45):
     """The status once three readings of the fan speed in a row agree within 3 %."""
-    began, seen, info = time.time(), [], {}
-    while time.time() - began < limit:
+    began, seen, info = time.monotonic(), [], {}
+    while time.monotonic() - began < limit:
         info = kit.web.info(timeout=5) or info
         seen = (seen + [num(info, 'fanrpm')])[-3:]
         if len(seen) == 3 and min(seen) > 0 and max(seen) - min(seen) <= 0.03 * max(seen):

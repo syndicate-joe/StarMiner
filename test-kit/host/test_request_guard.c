@@ -1,7 +1,11 @@
 /* Cases for the functions of main/request_guard.h. They run on the computer, see run.sh.
  *
  * Every input is copied into a heap block of its exact size, so that the address sanitizer reports a
- * read past the given length. */
+ * read past the given length.
+ *
+ * Copyright (C) 2026 StarMiner, https://github.com/ustarminer
+ * Written by SatSmith, https://github.com/satsmith
+ * SPDX-License-Identifier: GPL-3.0-only */
 #define _DEFAULT_SOURCE
 #include <stdio.h>
 #include <stdlib.h>

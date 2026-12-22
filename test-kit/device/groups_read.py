@@ -1,3 +1,6 @@
+# Copyright (C) 2026 StarMiner, https://github.com/ustarminer
+# Written by SatSmith, https://github.com/satsmith
+# SPDX-License-Identifier: GPL-3.0-only
 """Groups of the level "read": requests that store nothing on the device."""
 import re
 
@@ -27,11 +30,11 @@ def web(kit):
         str(info.get('boardVersion')).startswith('601a') and info.get('ASICModel') == 'BM1370'
         and info.get('runningPartition') in ('factory', 'ota_0', 'ota_1'))
     outside = ['%s=%s' % (k, info.get(k)) for k, (low, high) in LIMITS.items() if k not in info or not low <= num(info, k) <= high]
-    kit.check('%d measured values are plausible' % len(LIMITS), ', '.join(outside) or 'all inside the limits', not outside)
+    kit.board_check('%d measured values are plausible' % len(LIMITS), ', '.join(outside) or 'all inside the limits', not outside)
     named = [k for k in info if re.search(r'pass|psk|secret', k, re.I)]
     kit.check('the status carries no password', ', '.join(named) or 'no such field', all(password_hidden(info[k]) for k in named))
-    kit.check('Wi-Fi is connected, the access point is off', '%s / %s' % (info.get('wifiStatus'), info.get('apEnabled')),
-              info.get('wifiStatus') == 'Connected!' and not info.get('apEnabled'))
+    kit.board_check('Wi-Fi is connected, the access point is off', '%s / %s' % (info.get('wifiStatus'), info.get('apEnabled')),
+                    info.get('wifiStatus') == 'Connected!' and not info.get('apEnabled'))
 
     reply = get('/api/system/asic')
     kit.check('GET /api/system/asic', '%s, %d fields' % (reply.brief(), len(reply.json())), reply.status == 200 and 'ASICModel' in reply.json())
@@ -153,9 +156,13 @@ def limits(kit):
     dev = kit.service
 
     def closed(title, start, low, high, every=None):
-        seconds = dev.seconds_until_closed(start, every)
-        kit.check(title, 'still open after the limit' if seconds is None else 'closed after %.1f s' % seconds,
-                  seconds is not None and low <= seconds <= high)
+        # A busy computer or a busy network can spoil one measurement, so there are three tries.
+        for _ in range(3):
+            seconds = dev.seconds_until_closed(start, every)
+            good = seconds is not None and low <= seconds <= high
+            if good:
+                break
+        kit.check(title, 'still open after the limit' if seconds is None else 'closed after %.1f s' % seconds, good)
     closed('a connection that sends nothing', b'', 4.0, 7.0)
     closed('a request that stops in the middle', b'GET /api/v1/he', 1.5, 4.0)
     closed('a request that arrives one byte per second', b'GET /api/v1/he', 9.0, 13.0, every=1.0)

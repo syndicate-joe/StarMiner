@@ -54,7 +54,7 @@ Compared with the source of `V1.0.1-rc.17`:
 
 ## Files changed relative to upstream `cebfd1ae`
 
-117 added, 115 modified, 10 deleted on the branch `601a-local`. The tag `V1.0.1-rc.17-local.2` counts 103, 114 and 11.
+121 added, 115 modified, 10 deleted on the branch `601a-local`. The tag `V1.0.1-rc.17-local.2` counts 103, 114 and 11.
 
 ```
 M	.github/workflows/build.yml
@@ -295,6 +295,10 @@ A	test-kit/device/groups_power.py
 A	test-kit/device/groups_read.py
 A	test-kit/device/groups_settings.py
 A	test-kit/device/groups_update.py
+A	test-kit/emulator/firmware.sh
+A	test-kit/emulator/firmware/emulator.defaults
+A	test-kit/emulator/firmware/start/CMakeLists.txt
+A	test-kit/emulator/firmware/start/emulator_start.c
 A	test-kit/emulator/run.sh
 A	test-kit/host/run.sh
 A	test-kit/host/test_request_guard.c

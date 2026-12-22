@@ -1,3 +1,6 @@
+# Copyright (C) 2026 StarMiner, https://github.com/ustarminer
+# Written by SatSmith, https://github.com/satsmith
+# SPDX-License-Identifier: GPL-3.0-only
 """Groups of the level "update": files from your own build are installed through the web interface.
 
 They need the two files of the build that the device should run (see BUILD.md): the application, given with
@@ -34,7 +37,7 @@ def web_files(path):
 def upload(kit, path, data):
     """Uploads and waits for the restart that follows. Returns (reply, status after the restart, seconds)."""
     mark = kit.seconds_since_start()
-    reply = kit.web.call('POST', path, raw=data, timeout=240)
+    reply = kit.web.call('POST', path, raw=data, timeout=900 if kit.emulator else 240)
     info, seconds = kit.wait_restart(mark)
     return reply, info or {}, seconds
 
@@ -71,8 +74,9 @@ def update(kit):
         reply.brief(), seconds, info.get('version'), running, info.get('runningPartition')),
         reply.status == 200 and info.get('version') == version and info.get('runningPartition') == SLOTS.get(running))
     kit.check_settings(start, 'all settings survived the update')
-    info, seconds = kit.follow(mining, 900)
-    kit.check('mining resumes', '%s, %.0f GH/s, %d accepted' % (after(seconds), num(info, 'hashRate'), num(info, 'sharesAccepted')), seconds is not None)
+    info, seconds = kit.follow_chip(mining, 900)
+    kit.board_check('mining resumes', '%s, %.0f GH/s, %d accepted' % (
+        after(seconds), num(info, 'hashRate'), num(info, 'sharesAccepted')), seconds is not None)
 
 
 def recovery(kit):

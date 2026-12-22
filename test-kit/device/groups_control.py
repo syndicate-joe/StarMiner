@@ -1,3 +1,6 @@
+# Copyright (C) 2026 StarMiner, https://github.com/ustarminer
+# Written by SatSmith, https://github.com/satsmith
+# SPDX-License-Identifier: GPL-3.0-only
 """Groups of the level "control": the device restarts, sleeps, follows a schedule or loses its pools for a while."""
 import socket
 import threading
@@ -35,8 +38,8 @@ def set_schedule(kit, on, off):
 
 
 def again(kit, title='the chip hashes again'):
-    info, seconds = kit.follow(hashing, 600)
-    kit.check(title, '%s, %.0f GH/s' % (after(seconds), num(info, 'hashRate')), seconds is not None)
+    info, seconds = kit.follow_chip(hashing, 600)
+    kit.board_check(title, '%s, %.0f GH/s' % (after(seconds), num(info, 'hashRate')), seconds is not None)
 
 
 def restart(kit):
@@ -53,10 +56,10 @@ def restart(kit):
     kit.check('the same version from the same partition', '%s from %s' % (info.get('version'), info.get('runningPartition')),
               all(info.get(k) == before.get(k) for k in ('version', 'runningPartition')))
     kit.check_settings(before, 'all settings survived the restart')
-    kit.check('Wi-Fi joined again with the stored password', info.get('wifiStatus'), info.get('wifiStatus') == 'Connected!')
+    kit.board_check('Wi-Fi joined again with the stored password', info.get('wifiStatus'), info.get('wifiStatus') == 'Connected!')
     kit.check('the local service listens again', 'port %d' % kit.service.port, kit.service.wait_ready())
-    info, seconds = kit.follow(mining, 900)
-    kit.check('mining resumes: hash rate and an accepted share', '%s, %.0f GH/s, %d accepted' % (
+    info, seconds = kit.follow_chip(mining, 900)
+    kit.board_check('mining resumes: hash rate and an accepted share', '%s, %.0f GH/s, %d accepted' % (
         after(seconds), num(info, 'hashRate'), num(info, 'sharesAccepted')), seconds is not None)
 
 
@@ -68,7 +71,7 @@ def sleep(kit):
 
     def goes_to_sleep(command):
         reply = dev.post('/api/v1/' + command)
-        info, seconds = kit.follow(asleep, 90)
+        info, seconds = kit.follow(kit.asleep, 90)
         kit.check('%s: the chip is switched off, the device still answers' % command, '%s; %s, %.1f W' % (
             reply.brief(), after(seconds), num(info, 'power')), reply.code == 0 and seconds is not None)
 
@@ -83,10 +86,10 @@ def sleep(kit):
     time.sleep(10)
     info = kit.web.info()
     text, running = kit.no_restart_since(mark)
-    kit.check('it stays asleep without a restart', '%.1f W, %s' % (num(info, 'power'), text), asleep(info) and running)
+    kit.check('it stays asleep without a restart', '%.1f W, %s' % (num(info, 'power'), text), kit.asleep(info) and running)
     starts('/api/v1/power_on')
-    info, seconds = kit.follow(mining, 900)
-    kit.check('hash rate and an accepted share', '%s, %.0f GH/s' % (after(seconds), num(info, 'hashRate')), seconds is not None)
+    info, seconds = kit.follow_chip(mining, 900)
+    kit.board_check('hash rate and an accepted share', '%s, %.0f GH/s' % (after(seconds), num(info, 'hashRate')), seconds is not None)
     goes_to_sleep('power_off')
     starts('/api/v1/power_restart')
     again(kit)
@@ -136,18 +139,18 @@ def edges(kit):
     lead = 75
     dev.post('/api/v1/time_set', {'TimeArea': 'UTC'})
     try:
-        now, began = int(time.time()), time.time()
+        now, began = int(time.time()), time.monotonic()
         reply = set_schedule(kit, now - 3600, now + lead)
         kit.check('a window that ends in %d s is stored' % lead, reply.brief(), reply.status == 200)
         time.sleep(25)
         info = kit.web.info()
         kit.check('before the end of the window the device runs', '%.0f GH/s' % num(info, 'hashRate'), hashing(info) and not asleep(info))
         info, seconds = kit.follow(asleep, 200)
-        at = time.time() - began
+        at = time.monotonic() - began
         kit.check('at the end of the window the device goes to sleep', 'asleep %.0f s after the command' % at,
                   seconds is not None and lead - 10 <= at <= lead + 45)
         mark = kit.seconds_since_start()
-        now, began = int(time.time()), time.time()
+        now, began = int(time.time()), time.monotonic()
         reply = set_schedule(kit, now + lead, now + 10800)
         kit.check('a window that begins in %d s is stored' % lead, reply.brief(), reply.status == 200)
         time.sleep(25)
@@ -155,7 +158,7 @@ def edges(kit):
         text, running = kit.no_restart_since(mark)
         kit.check('before the start of the window the device stays asleep', '%.1f W, %s' % (num(info, 'power'), text), asleep(info) and running)
         info, _ = kit.wait_restart(mark)
-        at = time.time() - began
+        at = time.monotonic() - began
         kit.check('at the start of the window the device starts by itself', 'answers %.0f s after the command' % at,
                   bool(info) and lead - 10 <= at <= lead + 60)
         again(kit)
@@ -256,8 +259,9 @@ def load(kit):
     mark = kit.seconds_since_start()
 
     def together(count, request):
+        """Like a browser, everybody asks a second time when the connection was closed without an answer."""
         replies = []
-        threads = [threading.Thread(target=lambda: replies.append(request().status)) for _ in range(count)]
+        threads = [threading.Thread(target=lambda: replies.append(request().status or request().status)) for _ in range(count)]
         for thread in threads:
             thread.start()
         for thread in threads:

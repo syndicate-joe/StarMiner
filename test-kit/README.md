@@ -1,11 +1,12 @@
 # Test kit
 
-This folder checks that firmware built from the branch `601a-local` behaves as the [readme](../readme.md) describes. It has a software half, which needs no device, and a device half for a 601a board in your own network.
+This folder checks that firmware built from the branch `601a-local` behaves as the [readme](../readme.md) describes. It has a software half, which needs no device, and a device half for a 601a board in your own network. The device tests are used in both halves: they also run on the whole firmware in the emulator.
 
 | Folder | What it checks | What it needs | Time |
 |---|---|---|---|
 | `host/` | the request rules in `main/request_guard.h`, 215 cases | GCC or Clang | seconds |
-| `emulator/` | the unit tests of `test-ci/` (Stratum and ASIC components) in the ESP32-S3 emulator | ESP-IDF v5.5.2 with QEMU | about 2 minutes |
+| `emulator/run.sh` | the unit tests of `test-ci/` (Stratum and ASIC components) in the ESP32-S3 emulator | ESP-IDF v5.5.2 with QEMU | about 2 minutes |
+| `emulator/firmware.sh` | the whole firmware in the ESP32-S3 emulator, with 178 checks of the device tests | the same, and the web interface | about 20 minutes |
 | `device/` | the running firmware, through its two network services | Python 3.8 or newer, a 601a that is mining | from 2 minutes to about an hour |
 
 ## Software tests
@@ -24,7 +25,22 @@ test-kit/emulator/run.sh
 
 This builds `test-ci/`, starts it in the emulator and prints one line per test. The last line is `23 Tests 0 Failures 0 Ignored`. The build and the log are in `build/test-ci/`.
 
-The workflow file `.github/workflows/software-tests.yml` runs both programs on GitHub.
+### The whole firmware in the emulator
+
+```sh
+(cd main/http_server/axe-os && npm ci && npm run build)
+test-kit/emulator/firmware.sh
+```
+
+This needs LVGL in `components/lvgl__lvgl/`, as in step 3 of [BUILD.md](../BUILD.md). It builds the firmware for the emulator, starts it with invented settings and runs the levels `read`, `settings`, `control` and `update` of the device tests on it. The settings, the web interface, the service on port 10800, restarts, sleep and the installation of an update are all exercised this way, without a board. The tables of results are in `build/emulator/results*.txt`, and `build/emulator/serial.log` has everything that the firmware wrote.
+
+The emulator has the processor, the memory, the flash and a network card of an ESP32-S3. The mining chip, the sensors, the fan, the display and the radio are parts of the board. A check that needs one of them shows `skip` here and belongs to the device tests below.
+
+The firmware does not know that it runs in an emulator. No line of it is changed, and there is no switch in it: the test build adds one component, `emulator/firmware/start/`, which starts the parts of the firmware that work without the board. The top of `emulator_start.c` explains how.
+
+`test-kit/emulator/firmware.sh --stay` only starts the firmware. Its web interface is then at `http://127.0.0.1:8080` on your computer until you press Ctrl+C, which is handy for work on AxeOS.
+
+The workflow file `.github/workflows/software-tests.yml` runs all three programs on GitHub.
 
 ## Device tests
 
@@ -85,3 +101,7 @@ The kit accepts only an IPv4 address of a private range, or of this computer for
 - `tuning`, `fan`, `minfan` and `voltage` start from a device with voltage tuning switched on.
 - `sleep`, `minfan`, `schedule`, `edges` and `zone` start from a device without a stored schedule.
 - `restart` after `service-settings` shows that the stored Wi-Fi password is still the right one.
+
+## Licence
+
+The test kit is part of the firmware and has the same licence, the GNU General Public License v3.0. Copyright (C) 2026 [StarMiner](https://github.com/ustarminer), written by [SatSmith](https://github.com/satsmith).

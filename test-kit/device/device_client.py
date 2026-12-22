@@ -1,8 +1,14 @@
+# Copyright (C) 2026 StarMiner, https://github.com/ustarminer
+# Written by SatSmith, https://github.com/satsmith
+# SPDX-License-Identifier: GPL-3.0-only
 """Clients for the two network services of the firmware, and the helpers that the checks share.
 
 Web      the web server on port 80 (routes under /api/system and /api/v1)
 Service  the local TCP service on port 10800 (routes under /api/v1 and /local)
 Kit      both clients, the table of results, and the helpers that wait for a state of the device
+
+The device can also be the firmware in the emulator (see ../emulator/firmware.sh). It has no mining chip, no
+sensors, no fan, no display and no radio, so checks that need one of them are skipped there.
 
 Only the Python standard library is used.
 """
@@ -292,31 +298,31 @@ class Service:
 
     def seconds_until_closed(self, start, every=None, limit=16.0):
         """Opens a connection, sends the start of a request, and measures when the device closes it."""
-        began = time.time()
+        began = time.monotonic()
         next_byte = began + every if every else None
         with self.connect() as sock:
             if start:
                 sock.sendall(start)
             sock.settimeout(0.25)
-            while time.time() - began < limit:
+            while time.monotonic() - began < limit:
                 try:
                     if not sock.recv(4096):
-                        return time.time() - began
+                        return time.monotonic() - began
                 except socket.timeout:
                     pass
                 except OSError:
-                    return time.time() - began
-                if next_byte and time.time() >= next_byte:
+                    return time.monotonic() - began
+                if next_byte and time.monotonic() >= next_byte:
                     next_byte += every
                     try:
                         sock.sendall(b'x')
                     except OSError:
-                        return time.time() - began
+                        return time.monotonic() - began
         return None
 
     def wait_ready(self, seconds=60):
-        deadline = time.time() + seconds
-        while time.time() < deadline:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
             try:
                 self.connect(timeout=2.0).close()
                 return True
@@ -330,8 +336,8 @@ class Skip(Exception):
 
 
 class Kit:
-    def __init__(self, web, service, files=None):
-        self.web, self.service, self.files = web, service, files or {}
+    def __init__(self, web, service, files=None, emulator=False):
+        self.web, self.service, self.files, self.emulator = web, service, files or {}, emulator
         self.results = []
         self.group = ''
         self._read_at = {}
@@ -342,6 +348,12 @@ class Kit:
         number = 1 + sum(1 for r in self.results if r[0] == self.group)
         self.results.append((self.group, number, title, hide(str(got)), ok))
         print(self.line(self.results[-1]), flush=True)
+
+    def board_check(self, title, got, ok):
+        """A check of something that only the board has: a measured value, the Wi-Fi, the hash rate."""
+        if self.emulator:
+            got, ok = 'not in the emulator', None
+        self.check(title, got, ok)
 
     @staticmethod
     def line(row):
@@ -356,11 +368,28 @@ class Kit:
     def note(text):
         print('      .. ' + hide(text), flush=True)
 
+    # ---- mining or asleep --------------------------------------------------------------------
+    def asleep(self, info):
+        """A board that is asleep uses less than 8 W. The emulator measures no power, so there the firmware is asked."""
+        if self.emulator:
+            return self.service.get('/api/v1/heart').json.get('work_mode') == 'sleep'
+        return asleep(info)
+
+    def awake(self, info):
+        """True when the chip hashes. The emulator has no chip, so there it is enough that the firmware is not asleep."""
+        return not self.asleep(info) if self.emulator else hashing(info)
+
+    def follow_chip(self, done, seconds):
+        """The same as follow(), for something that takes a chip. The emulator does not wait for it."""
+        return ({}, None) if self.emulator else self.follow(done, seconds)
+
     # ---- waiting -----------------------------------------------------------------------------
     def follow(self, done, seconds, pause=5):
         """Reads the status until done(info) holds. Returns (last info, seconds needed or None)."""
-        began, last, info = time.time(), None, None
-        while time.time() - began < seconds:
+        if self.emulator:
+            pause = 1   # nothing has to warm up or cool down there
+        began, last, info = time.monotonic(), None, None
+        while time.monotonic() - began < seconds:
             now = self.web.info(timeout=5)
             if now is not None:
                 info = now
@@ -368,10 +397,10 @@ class Kit:
                 if state != last:
                     last = state
                     self.note('%d s: %.0f GH/s, %d shares, %.1f W, core %d mV' % (
-                        time.time() - began, num(info, 'hashRate'), num(info, 'sharesAccepted'), num(info, 'power'),
+                        time.monotonic() - began, num(info, 'hashRate'), num(info, 'sharesAccepted'), num(info, 'power'),
                         num(info, 'coreVoltageActual')))
                 if done(info):
-                    return info, time.time() - began
+                    return info, time.monotonic() - began
             time.sleep(pause)
         return info or {}, None
 
@@ -380,7 +409,7 @@ class Kit:
         value = self.service.get('/api/v1/time_get').json.get('UtcTime')
         if not isinstance(value, (int, float)):
             return None
-        self._read_at[float(value)] = time.time()
+        self._read_at[float(value)] = time.monotonic()
         return float(value)
 
     def no_restart_since(self, mark):
@@ -388,7 +417,7 @@ class Kit:
         now = self.seconds_since_start()
         if mark is None or now is None:
             return 'the counter of the device could not be read', False
-        return '%d -> %d s since the start' % (mark, now), time.time() - now <= self._read_at[mark] - mark + 4
+        return '%d -> %d s since the start' % (mark, now), time.monotonic() - now <= self._read_at[mark] - mark + 4
 
     def wait_restart(self, mark, seconds=240):
         """Waits until the chip has restarted and answers. mark: seconds_since_start() before the command.
@@ -396,9 +425,9 @@ class Kit:
         The clock time of the last start is compared, not the counter alone: the mark can be small when it
         was read shortly after an earlier restart.
         """
-        began, down = time.time(), False
+        began, down = time.monotonic(), False
         started_at = self._read_at[mark] - mark if mark in self._read_at else None
-        while time.time() - began < seconds:
+        while time.monotonic() - began < seconds:
             info = self.web.info(timeout=4)
             if info is None:
                 down = True
@@ -407,12 +436,12 @@ class Kit:
                 if started_at is None:
                     restarted = down
                 else:
-                    restarted = now is not None and time.time() - now > started_at + 4
+                    restarted = now is not None and time.monotonic() - now > started_at + 4
                 if restarted:
                     self.service.wait_ready()
-                    return info, time.time() - began
+                    return info, time.monotonic() - began
             time.sleep(2)
-        return None, time.time() - began
+        return None, time.monotonic() - began
 
     def restart(self, title):
         mark = self.seconds_since_start()

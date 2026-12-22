@@ -2,7 +2,7 @@
 
 This branch contains the source code of the StarMiner 601a firmware in its local edition. The local edition is made from the source of StarMiner firmware `V1.0.1-rc.17` and `V1.0.1-rc.10` and runs without the StarMiner cloud service: the device does not register with or log in to a cloud service, and it opens no MQTT session. It is set up and controlled locally: over Bluetooth, the local TCP service on port 10800 and the AxeOS web interface. The source also contains hardware revision detection, the handling of 5 V and 12 V boards, the factory test code and, from `V1.0.1-rc.17`, voltage tuning. The newest tag, `V1.0.1-rc.17-local.2`, adds a set of corrections to the local TCP service, the Bluetooth setup service and the firmware download.
 
-The firmware is a modified version of [ESP-Miner](https://github.com/bitaxeorg/ESP-Miner) by bitaxeorg and is licensed under the GNU General Public License v3.0. It is not the official Bitaxe firmware. [`NOTICE.md`](./NOTICE.md) gives the upstream commit, the dates of the changes and the list of every changed file. The design files of the boards are in [ustarminer/StarMiner-hardware](https://github.com/ustarminer/StarMiner-hardware).
+The firmware is a modified version of [ESP-Miner](https://github.com/bitaxeorg/ESP-Miner) by bitaxeorg and is licensed under the GNU General Public License v3.0. StarMiner develops it for the 601a boards. [`NOTICE.md`](./NOTICE.md) gives the upstream commit, the dates of the changes and the list of every changed file. The design files of the boards are in [ustarminer/StarMiner-hardware](https://github.com/ustarminer/StarMiner-hardware).
 
 ## Contents
 

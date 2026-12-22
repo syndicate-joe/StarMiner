@@ -2,6 +2,7 @@
 
 This is a modified version of ESP-Miner (https://github.com/bitaxeorg/ESP-Miner),
 licensed under the GNU General Public License v3.0 (see LICENSE).
+It is not the official Bitaxe firmware.
 
 - Version: `V1.0.1-rc.17-local.2`, the local edition of StarMiner firmware `V1.0.1-rc.17` with corrections
 - Based on upstream ESP-Miner commit `cebfd1ae` (2025-12-24, v2.13.0b1 + 10 commits)

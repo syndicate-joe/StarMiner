@@ -4,8 +4,20 @@ This branch contains the source code of the StarMiner 601a firmware in its local
 
 The firmware is a modified version of [ESP-Miner](https://github.com/bitaxeorg/ESP-Miner) by bitaxeorg and is licensed under the GNU General Public License v3.0. StarMiner develops it for the 601a boards. [`NOTICE.md`](./NOTICE.md) gives the upstream commit, the dates of the changes and the list of every changed file. The design files of the boards are in [ustarminer/StarMiner-hardware](https://github.com/ustarminer/StarMiner-hardware).
 
+## You decide what the miner does
+
+The whole source of this firmware is in this repository, and [`BUILD.md`](./BUILD.md) names the libraries that it takes from other projects. So you can check each line of this table.
+
+| | |
+|---|---|
+| **Your hash power** | The chip works for the pool in the settings. The source holds no fee and no hidden pool: [`main/tasks/stratum_task.c`](./main/tasks/stratum_task.c). The settings start with the default pools of ESP-Miner, so enter your own address before you start. |
+| **Your data** | [Network connections](#network-connections) lists every outside connection and what it is for. A saved password shows as `*****`, also to your own programs. |
+| **Your control** | No account and no login. Orders come from your own network or from Bluetooth range: [Local TCP service](#local-tcp-service-on-port-10800), [Bluetooth setup service](#bluetooth-setup-service). |
+| **Check it yourself** | [`BUILD.md`](./BUILD.md) shows how to build the firmware and install your own build. [Testing](#testing) shows how to repeat the tests. |
+
 ## Contents
 
+- [You decide what the miner does](#you-decide-what-the-miner-does)
 - [At a glance](#at-a-glance)
 - [Versions](#versions)
 - [Corrections in V1.0.1-rc.17-local.2](#corrections-in-v101-rc17-local2)
